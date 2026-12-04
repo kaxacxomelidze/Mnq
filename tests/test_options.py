@@ -1,4 +1,5 @@
 import math
+from datetime import datetime, timezone
 
 import numpy as np
 import pytest
@@ -95,21 +96,29 @@ def test_iv_rank_percentile():
 
 
 HIST = np.linspace(0.15, 0.35, 252)
+NOW = datetime(2026, 1, 6, 16, 0, tzinfo=timezone.utc)      # Tue 11:00 ET
+
+
+def risk(**kw):
+    from mnq.config import RiskConfig
+    from mnq.risk.manager import RiskManager
+    from mnq.session import OPTIONS_SESSION
+    return RiskManager(RiskConfig(**kw), OPTIONS_SESSION)
 
 
 def test_decide_low_iv_rank_no_trade():
-    d = decide_condor(F, 45, lambda k: 0.17, HIST, 0.12)
+    d = decide_condor(F, 45, lambda k: 0.17, HIST, 0.12, risk(), NOW)
     assert d.action == "NO_TRADE" and "IV rank" in d.reasons[1]
 
 
 def test_decide_no_vrp_no_trade():
-    d = decide_condor(F, 45, lambda k: 0.26, HIST, 0.26, n_paths=1500)
+    d = decide_condor(F, 45, lambda k: 0.26, HIST, 0.26, risk(), NOW, n_paths=1500)
     assert d.action == "NO_TRADE"
 
 
 def test_decide_trades_only_within_max_loss():
     cfg = OptionsConfig(commission_per_leg=0.0, slippage_points_per_leg=0.0, max_loss_usd=100)
-    d = decide_condor(F, 45, lambda k: 0.26, HIST, 0.16, cfg, n_paths=1500)
+    d = decide_condor(F, 45, lambda k: 0.26, HIST, 0.16, risk(), NOW, cfg, n_paths=1500)
     assert d.action == "SELL_IRON_CONDOR"
     assert d.condor["max_loss_usd"] <= 100
     assert d.contracts * d.condor["max_loss_usd"] <= 100
@@ -121,3 +130,28 @@ def test_config_validation():
         OptionsConfig(exit_dte=50).validate()
     with pytest.raises(ValueError):
         OptionsConfig(tail_df=2).validate()
+
+
+def test_options_go_through_risk_manager():
+    cfg = OptionsConfig(commission_per_leg=0.0, slippage_points_per_leg=0.0, max_loss_usd=100)
+    r = risk()
+    r.engage_kill_switch("test")
+    d = decide_condor(F, 45, lambda k: 0.26, HIST, 0.16, r, NOW, cfg, n_paths=800)
+    assert d.action == "NO_TRADE" and "kill switch" in " ".join(d.reasons)
+    r2 = risk(max_daily_loss=300)
+    r2.record_closed_trade(-260, NOW)                         # $40 left today
+    d2 = decide_condor(F, 45, lambda k: 0.26, HIST, 0.16, r2, NOW, cfg, n_paths=800)
+    if d2.action == "SELL_IRON_CONDOR":
+        assert d2.contracts * d2.condor["max_loss_usd"] <= 40 + 1e-9
+    r3 = risk(max_options_loss_in_use=300)
+    r3.update_position(0, 0, options_loss_in_use=290)
+    d3 = decide_condor(F, 45, lambda k: 0.26, HIST, 0.16, r3, NOW, cfg, n_paths=800)
+    assert d3.action == "NO_TRADE"
+
+
+def test_sizing_maximizes_total_ev():
+    cfg = OptionsConfig(commission_per_leg=0.0, slippage_points_per_leg=0.0, max_loss_usd=100)
+    d = decide_condor(F, 45, lambda k: 0.26, HIST, 0.16, risk(), NOW, cfg, n_paths=1500)
+    best_total = max(c["total_ev_lo_usd"] for c in d.candidates if c["ev_managed_lo_usd"] > 0)
+    chosen = [c for c in d.candidates if c["max_loss_usd"] == d.condor["max_loss_usd"]][0]
+    assert chosen["total_ev_lo_usd"] == pytest.approx(best_total)

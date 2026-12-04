@@ -47,6 +47,16 @@ class RiskConfig:
     kelly_fraction: float = 0.25
     funded_profit_target: float | None = None
     funded_consistency_pct: float | None = None   # e.g. 0.30 = best day must stay < 30% of target
+    # drawdown_mode: static | intraday_trailing | eod_trailing  (trailing_drawdown=True => intraday)
+    drawdown_mode: str = "static"
+    drawdown_lock: float | None = None            # trailing floor stops rising at this equity level
+    max_options_loss_in_use: float = 300.0        # sum of max losses of open option structures
+
+    @property
+    def effective_drawdown_mode(self) -> str:
+        if self.trailing_drawdown and self.drawdown_mode == "static":
+            return "intraday_trailing"
+        return self.drawdown_mode
 
     def validate(self) -> None:
         if not 0 < self.kelly_fraction <= 0.5:
@@ -60,6 +70,8 @@ class RiskConfig:
             raise ConfigError("max_contracts and max_positions must be >= 1")
         if self.funded_consistency_pct is not None and not 0 < self.funded_consistency_pct <= 1:
             raise ConfigError("funded_consistency_pct must be in (0, 1]")
+        if self.drawdown_mode not in ("static", "intraday_trailing", "eod_trailing"):
+            raise ConfigError("drawdown_mode must be static | intraday_trailing | eod_trailing")
 
 
 @dataclass(frozen=True)
@@ -169,6 +181,9 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         kelly_fraction=_get(env, "MNQ_KELLY_FRACTION", 0.25, float),
         funded_profit_target=_get(env, "MNQ_FUNDED_PROFIT_TARGET", None, float),
         funded_consistency_pct=_get(env, "MNQ_FUNDED_CONSISTENCY_PCT", None, float),
+        drawdown_mode=env.get("MNQ_DRAWDOWN_MODE", "static") or "static",
+        drawdown_lock=_get(env, "MNQ_DRAWDOWN_LOCK", None, float),
+        max_options_loss_in_use=_get(env, "MNQ_MAX_OPTIONS_LOSS_IN_USE", 300.0, float),
     )
     stats = StatsConfig(
         alpha=_get(env, "MNQ_CONFIDENCE_ALPHA", 0.05, float),

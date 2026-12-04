@@ -15,12 +15,16 @@ from __future__ import annotations
 
 import math
 from dataclasses import asdict, dataclass, field
-from typing import Callable
+from datetime import datetime
+from typing import TYPE_CHECKING, Callable
 
 import numpy as np
 from scipy.stats import t as student_t
 
 from mnq.options import black76 as b76
+
+if TYPE_CHECKING:
+    from mnq.risk.manager import RiskManager
 
 IVFunc = Callable[[float], float]          # strike -> implied vol (annualized)
 
@@ -291,18 +295,21 @@ class CondorDecision:
     managed: dict | None = None
     reasons: list[str] = field(default_factory=list)
     candidates: list[dict] = field(default_factory=list)
+    risk_verdict: dict | None = None
 
 
 def decide_condor(F: float, dte: int, iv: IVFunc, iv_history: np.ndarray, sigma_real_forecast: float,
-                  cfg: OptionsConfig = OptionsConfig(), risk_budget_usd: float | None = None,
+                  risk: "RiskManager", now: datetime, cfg: OptionsConfig = OptionsConfig(),
                   max_wing_steps: int = 10, n_paths: int = 4000) -> CondorDecision:
-    """Pick the wing width that maximizes the conservative EV, subject to the max-loss cap.
+    """Pick the wing width and size that maximize TOTAL conservative EV (contracts x EV_lo),
+    subject to contracts x max_loss <= cap, then submit to the RiskManager (absolute authority).
 
-    Trade only if: IV rank >= min, max loss <= cap, EV lower bound (managed, stressed) > 0,
-    AND EV held to expiry (stressed, fat tails) > 0.
+    Trade only if: IV rank >= min, max loss <= cap, managed EV lower bound > 0,
+    stressed expiry EV > 0, AND the RiskManager approves.
     """
+    from mnq.risk.manager import TradeIntent
+
     cfg.validate()
-    reasons: list[str] = []
     atm_iv = iv(F)
     ivr = iv_rank(atm_iv, iv_history)
     vrp = atm_iv - sigma_real_forecast
@@ -310,7 +317,7 @@ def decide_condor(F: float, dte: int, iv: IVFunc, iv_history: np.ndarray, sigma_
               f"VRP={vrp:+.1%} IVR={ivr:.0f}")
     if ivr < cfg.min_iv_rank:
         return CondorDecision("NO_TRADE", reasons=[header, f"IV rank {ivr:.0f} < {cfg.min_iv_rank:.0f}: premium too cheap"])
-    cap = cfg.max_loss_usd if risk_budget_usd is None else min(cfg.max_loss_usd, risk_budget_usd)
+    cap = min(cfg.max_loss_usd, risk.cfg.max_risk_per_trade)
 
     cands = []
     for ws in range(1, max_wing_steps + 1):
@@ -319,29 +326,35 @@ def decide_condor(F: float, dte: int, iv: IVFunc, iv_history: np.ndarray, sigma_
             continue
         if c.max_loss_usd > cap:
             break                              # wider wings only increase max loss
-        st = condor_stats(c, sigma_real_forecast, atm_iv, cfg)
-        cands.append((c, st))
+        cands.append((c, condor_stats(c, sigma_real_forecast, atm_iv, cfg)))
     if not cands:
         return CondorDecision("NO_TRADE", reasons=[header, f"no condor with positive credit and max loss <= ${cap:.0f}"])
 
     evaluated = []
     for c, st in cands:
         m = simulate_managed(c, dte, iv, sigma_real_forecast, cfg, n_paths=n_paths)
-        evaluated.append((c, st, m))
+        n_fit = int(cap // c.max_loss_usd)
+        evaluated.append((c, st, m, n_fit))
     cand_dicts = [{"wing": c.put_width, "credit": c.credit_points, "max_loss_usd": c.max_loss_usd,
-                   "ev_expiry_usd": st.ev_expiry_usd, "ev_managed_lo_usd": m.ev_lo_usd,
-                   "win_rate": m.win_rate} for c, st, m in evaluated]
-    ok = [(c, st, m) for c, st, m in evaluated if m.ev_lo_usd > 0 and st.ev_expiry_usd > 0]
+                   "contracts_fit": n, "ev_expiry_usd": st.ev_expiry_usd, "ev_managed_lo_usd": m.ev_lo_usd,
+                   "total_ev_lo_usd": n * m.ev_lo_usd, "win_rate": m.win_rate} for c, st, m, n in evaluated]
+    ok = [e for e in evaluated if e[2].ev_lo_usd > 0 and e[1].ev_expiry_usd > 0 and e[3] >= 1]
     if not ok:
         best = max(evaluated, key=lambda x: x[2].ev_lo_usd)
         return CondorDecision("NO_TRADE", reasons=[header,
                               f"no positive conservative EV (best managed EV_lo=${best[2].ev_lo_usd:.2f}, "
                               f"expiry EV=${best[1].ev_expiry_usd:.2f}) — no volatility edge"],
                               candidates=cand_dicts)
-    c, st, m = max(ok, key=lambda x: x[2].ev_lo_usd)
-    contracts = int(cap // c.max_loss_usd)
+    c, st, m, n_fit = max(ok, key=lambda x: x[3] * x[2].ev_lo_usd)
+    verdict = risk.evaluate(TradeIntent(1, n_fit, c.max_loss_usd, kind="options"), now)
+    if not verdict.approved:
+        return CondorDecision("NO_TRADE", condor=c.to_dict(), stats=st.to_dict(), managed=m.to_dict(),
+                              reasons=[header, "edge found but risk veto: " + "; ".join(verdict.reasons)],
+                              candidates=cand_dicts, risk_verdict=verdict.to_dict())
     reasons = [header,
                f"{c.put_long:g}/{c.put_short:g}P – {c.call_short:g}/{c.call_long:g}C, credit {c.credit_points:g} pts",
-               f"max loss ${c.max_loss_usd:.2f} <= cap ${cap:.0f}; POP(expiry)={st.pop_expiry:.1%}; "
-               f"managed win rate={m.win_rate:.1%}; EV_lo=${m.ev_lo_usd:.2f}/condor"]
-    return CondorDecision("SELL_IRON_CONDOR", contracts, c.to_dict(), st.to_dict(), m.to_dict(), reasons, cand_dicts)
+               f"max loss ${c.max_loss_usd:.2f}/condor x{verdict.contracts} <= cap ${cap:.0f}; "
+               f"POP(expiry)={st.pop_expiry:.1%}; managed win rate={m.win_rate:.1%}; EV_lo=${m.ev_lo_usd:.2f}/condor",
+               *verdict.reasons]
+    return CondorDecision("SELL_IRON_CONDOR", verdict.contracts, c.to_dict(), st.to_dict(), m.to_dict(),
+                          reasons, cand_dicts, verdict.to_dict())

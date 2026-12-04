@@ -19,7 +19,12 @@ import sys
 
 import numpy as np
 
+from datetime import datetime, timezone
+
+from mnq.config import RiskConfig
 from mnq.options.iron_condor import OptionsConfig, decide_condor
+from mnq.risk.manager import RiskManager
+from mnq.session import OPTIONS_SESSION
 
 
 def main(argv=None) -> int:
@@ -52,7 +57,10 @@ def main(argv=None) -> int:
 
     cfg = OptionsConfig(commission_per_leg=a.commission, slippage_points_per_leg=a.slippage,
                         max_loss_usd=a.max_loss, strike_step=a.strike_step, short_delta=a.short_delta)
-    d = decide_condor(a.price, a.dte, lambda k: a.iv, hist, a.rv, cfg, max_wing_steps=30, n_paths=a.paths)
+    rm = RiskManager(RiskConfig(max_risk_per_trade=a.max_loss, max_daily_loss=max(300.0, a.max_loss),
+                                max_options_loss_in_use=max(300.0, a.max_loss)), OPTIONS_SESSION)
+    now = datetime(2026, 1, 6, 16, 0, tzinfo=timezone.utc)   # a normal session time; CLI is analysis only
+    d = decide_condor(a.price, a.dte, lambda k: a.iv, hist, a.rv, rm, now, cfg, max_wing_steps=30, n_paths=a.paths)
 
     print(f"\nDECISION: {d.action}" + (f"  x{d.contracts}" if d.contracts else ""))
     for r in d.reasons:
