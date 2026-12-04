@@ -1,0 +1,261 @@
+//@version=6
+// MNQ Probability Engine — TradingView research indicator
+// Same mathematics as the Python engine (docs/MATH_SPEC.md), computed causally on chart history:
+//   - ATR, EWMA volatility, volatility percentile
+//   - Regime: variance ratio z (homoskedastic approx.; Python uses the robust z*),
+//     Newey-West drift t-stat, efficiency ratio
+//   - Triple-barrier outcomes (non-overlapping) per direction x regime
+//   - Beta posterior on P(TP before SL), prior = driftless first-passage sl/(tp+sl)
+//   - EV per contract net of costs, lower confidence bound (Bonferroni-adjusted)
+//   - Fractional Kelly contracts at the LOWER bound of p
+// Statistics at bar i only use trades that had fully completed by bar i: no look-ahead.
+// Default output is NO TRADE. A signal needs n >= min samples AND EV lower bound > 0.
+// Chart history is limited by your TradingView plan; few samples => no signals (by design).
+indicator("MNQ Probability Engine", shorttitle="MNQ-PE", overlay=true, max_bars_back=1000, max_labels_count=100)
+
+// ───────────────────────────── Inputs
+grpB = "Bracket"
+atrLen  = input.int(14, "ATR length", minval=1, group=grpB)
+tpMult  = input.float(1.0, "TP distance (x ATR)", minval=0.25, step=0.25, group=grpB)
+slMult  = input.float(1.0, "SL distance (x ATR)", minval=0.25, step=0.25, group=grpB)
+horizon = input.int(30, "Max bars in trade (time-out)", minval=1, maxval=300, group=grpB)
+
+grpC = "Costs (per contract)"
+commSide  = input.float(0.62, "Commission per side ($)", minval=0, group=grpC)
+entrySlip = input.float(1.0, "Entry slippage (ticks)", minval=0, group=grpC)
+stopSlip  = input.float(1.0, "Stop slippage (ticks)", minval=0, group=grpC)
+
+grpS = "Statistics"
+alphaIn      = input.float(0.05, "Alpha (one-sided)", minval=0.001, maxval=0.25, group=grpS)
+configsTried = input.int(1, "Bracket settings you have tried", minval=1, group=grpS, tooltip="Every TP/SL/horizon combination you have looked at counts as more hypotheses tested. Raise this honestly; it widens the confidence bound (Bonferroni).")
+priorN       = input.float(20, "Prior strength n0", minval=1, group=grpS)
+minN         = input.int(100, "Min samples per setup", minval=30, group=grpS)
+
+grpR = "Volatility / regime"
+ewmaLam = input.float(0.94, "EWMA lambda", minval=0.5, maxval=0.999, group=grpR)
+volWin  = input.int(390, "Vol percentile window (bars)", minval=20, maxval=900, group=grpR)
+regWin  = input.int(120, "Regime window (bars)", minval=30, maxval=500, group=grpR)
+vrQ     = input.int(5, "Variance-ratio q", minval=2, maxval=30, group=grpR)
+
+grpK = "Sizing"
+equity    = input.float(10000, "Account equity ($)", minval=1, group=grpK)
+kellyFrac = input.float(0.25, "Kelly fraction (max 0.5)", minval=0.05, maxval=0.5, step=0.05, group=grpK)
+maxRisk   = input.float(100, "Max risk per trade ($)", minval=1, group=grpK)
+maxCts    = input.int(5, "Max contracts", minval=1, group=grpK)
+
+showTable = input.bool(true, "Show statistics table")
+
+pv   = syminfo.pointvalue   // MNQ: 2.0
+tick = syminfo.mintick      // MNQ: 0.25
+
+// ───────────────────────────── Helpers
+// Inverse standard normal CDF (Acklam), valid for 0 < p < 0.5
+f_normInvLow(float p) =>
+    float x = na
+    if p < 0.02425
+        q = math.sqrt(-2.0 * math.log(p))
+        x := (((((-7.784894002430293e-03 * q - 3.223964580411365e-01) * q - 2.400758277161838e+00) * q - 2.549732539343734e+00) * q + 4.374664141464968e+00) * q + 2.938163982698783e+00) / ((((7.784695709041462e-03 * q + 3.224671290700398e-01) * q + 2.445134137142996e+00) * q + 3.754408661907416e+00) * q + 1.0)
+    else
+        q = p - 0.5
+        r2 = q * q
+        x := (((((-3.969683028665376e+01 * r2 + 2.209460984245205e+02) * r2 - 2.759285104469687e+02) * r2 + 1.383577518672690e+02) * r2 - 3.066479806614716e+01) * r2 + 2.506628277459239e+00) * q / (((((-5.447609879822406e+01 * r2 + 1.615858368580409e+02) * r2 - 1.556989798598866e+02) * r2 + 6.680131188771972e+01) * r2 - 1.328068155288572e+01) * r2 + 1.0)
+    x
+
+// Bracket economics for one contract: TP/SL in points (tick-rounded), $ net win / net loss
+f_econ(float atrV) =>
+    tpPts   = math.max(tick, math.ceil(tpMult * atrV / tick) * tick)
+    slPts   = math.max(tick, math.ceil(slMult * atrV / tick) * tick)
+    fixed   = 2.0 * commSide + entrySlip * tick * pv
+    netWin  = tpPts * pv - fixed
+    netLoss = (slPts + stopSlip * tick) * pv + fixed
+    [tpPts, slPts, fixed, netWin, netLoss]
+
+// ───────────────────────────── Volatility
+atrV = ta.atr(atrLen)
+r = math.log(close / close[1])
+var float ewVar = na
+if not na(r)
+    ewVar := na(ewVar) ? r * r : ewmaLam * ewVar + (1 - ewmaLam) * r * r
+ewVol  = math.sqrt(ewVar)
+volPct = ta.percentrank(ewVol, volWin)
+
+// ───────────────────────────── Regime
+rq   = math.log(close / close[vrQ])
+varA = ta.variance(r, regWin)
+varQ = ta.variance(rq, regWin)
+vr   = varQ / (vrQ * varA)
+vrZ  = (vr - 1) / math.sqrt(2.0 * (2 * vrQ - 1) * (vrQ - 1) / (3.0 * vrQ * regWin))
+er   = math.abs(close - close[regWin]) / math.sum(math.abs(close - close[1]), regWin)
+
+// Newey-West t-stat of mean return (robust to autocorrelation; ~N(0,1) on a random walk)
+float trendT = na
+if bar_index > regWin + 1
+    float m = 0.0
+    for j = 0 to regWin - 1
+        m += r[j]
+    m := m / regWin
+    float s = 0.0
+    for j = 0 to regWin - 1
+        s += math.pow(r[j] - m, 2)
+    s := s / regWin
+    L = int(math.floor(4 * math.pow(regWin / 100.0, 2.0 / 9.0)))
+    if L > 0
+        for l = 1 to L
+            float c = 0.0
+            for j = 0 to regWin - l - 1
+                c += (r[j] - m) * (r[j + l] - m)
+            s += 2 * (1 - l / (L + 1.0)) * c / regWin
+    trendT := s > 0 ? m / math.sqrt(s / regWin) : 0.0
+
+// regime codes: 0 trend up, 1 trend down, 2 ranging, 3 neutral, -1 unstable/unknown (no trading)
+int regime = -1
+string regName = "UNKNOWN"
+warm = bar_index > math.max(volWin, regWin) + atrLen + vrQ
+if warm and not na(vrZ) and not na(trendT) and not na(volPct) and not na(er)
+    if volPct >= 97
+        regName := "UNSTABLE (extreme vol)"
+    else if math.abs(trendT) > 2.5 and vrZ > 1.96
+        regime  := trendT > 0 ? 0 : 1
+        regName := trendT > 0 ? "TRENDING UP" : "TRENDING DOWN"
+    else if vrZ < -1.96 or (math.abs(trendT) < 1 and er < 0.2)
+        regime  := 2
+        regName := "RANGING"
+    else
+        regime  := 3
+        regName := "NEUTRAL"
+
+// ───────────────────────────── Triple-barrier outcomes (completed trades only)
+// index = direction * 4 + regime ; direction 0 = long, 1 = short
+var cnt   = array.new_float(8, 0.0)
+var wins  = array.new_float(8, 0.0)
+var rSum  = array.new_float(8, 0.0)
+var r2Sum = array.new_float(8, 0.0)
+var int nextLong  = 0
+var int nextShort = 0
+
+regT = regime[horizon]
+atrT = atrV[horizon]
+tIdx = bar_index - horizon
+if tIdx > 0 and not na(regT) and regT >= 0 and not na(atrT) and atrT > 0
+    [tpP, slP, fixedC, nWin, nLoss] = f_econ(atrT)
+    entry = open[horizon - 1]                    // decision at close of t, entry at open of t+1
+    for d = 0 to 1
+        nextAllowed = d == 0 ? nextLong : nextShort
+        if tIdx >= nextAllowed                   // non-overlapping events (honest sample size)
+            int outcome = 0
+            int held = horizon
+            for k = horizon - 1 to 0
+                hitTp = d == 0 ? high[k] >= entry + tpP : low[k] <= entry - tpP
+                hitSl = d == 0 ? low[k] <= entry - slP : high[k] >= entry + slP
+                if hitSl                         // SL checked first: same-bar ambiguity = loss
+                    outcome := -1
+                    held := horizon - k
+                    break
+                if hitTp
+                    outcome := 1
+                    held := horizon - k
+                    break
+            float rr = 0.0
+            if outcome == 1
+                rr := nWin / nLoss
+            else if outcome == -1
+                rr := -1.0
+            else
+                exitPts = d == 0 ? close - entry : entry - close
+                rr := (exitPts * pv - fixedC - entrySlip * tick * pv) / nLoss
+            idx = d * 4 + regT
+            array.set(cnt, idx, array.get(cnt, idx) + 1)
+            array.set(wins, idx, array.get(wins, idx) + (outcome == 1 ? 1 : 0))
+            array.set(rSum, idx, array.get(rSum, idx) + rr)
+            array.set(r2Sum, idx, array.get(r2Sum, idx) + rr * rr)
+            if d == 0
+                nextLong := tIdx + 1 + held
+            else
+                nextShort := tIdx + 1 + held
+
+// ───────────────────────────── Current estimates
+K = 8 * configsTried
+z = -f_normInvLow(alphaIn / K)
+[tpNow, slNow, fixedNow, nWinNow, nLossNow] = f_econ(atrV)
+breakeven = nLossNow / (nWinNow + nLossNow)
+p0 = slMult / (tpMult + slMult)               // driftless prior: gross EV = 0, net EV < 0
+
+f_eval(int d) =>
+    idx   = d * 4 + math.max(regime, 0)
+    n     = array.get(cnt, idx)
+    w     = array.get(wins, idx)
+    a     = p0 * priorN + w
+    b     = (1 - p0) * priorN + (n - w)
+    pMean = a / (a + b)
+    pSd   = math.sqrt(a * b / (math.pow(a + b, 2) * (a + b + 1)))
+    pLo   = math.max(0.0, pMean - z * pSd)
+    evMean   = n > 0 ? array.get(rSum, idx) / n * nLossNow : pMean * nWinNow - (1 - pMean) * nLossNow
+    evLoBeta = pLo * nWinNow - (1 - pLo) * nLossNow        // time-outs counted as full losses (conservative)
+    float evLoSamp = na
+    if n >= 2
+        mR = array.get(rSum, idx) / n
+        vR = (array.get(r2Sum, idx) - n * mR * mR) / (n - 1)
+        evLoSamp := (mR - z * math.sqrt(math.max(vR, 0.0)) / math.sqrt(n)) * nLossNow
+    evLo = na(evLoSamp) ? evLoBeta : math.min(evLoBeta, evLoSamp)
+    [n, pMean, pLo, evMean, evLo]
+
+[nL, pL, pLoL, evL, evLoL] = f_eval(0)
+[nS, pS, pLoS, evS, evLoS] = f_eval(1)
+
+okL = regime >= 0 and nL >= minN and evLoL > 0
+okS = regime >= 0 and nS >= minN and evLoS > 0
+string decision = "NO TRADE"
+if okL and (not okS or evLoL >= evLoS)
+    decision := "LONG"
+else if okS
+    decision := "SHORT"
+
+pSel  = decision == "SHORT" ? pLoS : pLoL
+evSel = decision == "SHORT" ? evLoS : evLoL
+nSel  = decision == "SHORT" ? nS : nL
+
+// Fractional Kelly at the lower bound of p, then hard caps
+bRatio  = nWinNow / nLossNow
+kStar   = pSel - (1 - pSel) / bRatio
+int cts = 0
+if decision != "NO TRADE" and kStar > 0
+    cts := int(math.min(math.min(math.floor(kellyFrac * kStar * equity / nLossNow), math.floor(maxRisk / nLossNow)), maxCts))
+
+// ───────────────────────────── Plots, signals, alerts
+isLong  = decision == "LONG" and cts > 0
+isShort = decision == "SHORT" and cts > 0
+plotshape(isLong and not isLong[1] and barstate.isconfirmed, "Long edge", shape.triangleup, location.belowbar, color.new(color.teal, 0), size=size.small)
+plotshape(isShort and not isShort[1] and barstate.isconfirmed, "Short edge", shape.triangledown, location.abovebar, color.new(color.red, 0), size=size.small)
+
+if barstate.isconfirmed and (isLong or isShort)
+    msg = '{"source":"tradingview","symbol":"' + syminfo.ticker + '","action":"' + decision + '","close":' + str.tostring(close) + ',"tp_points":' + str.tostring(tpNow) + ',"sl_points":' + str.tostring(slNow) + ',"contracts":' + str.tostring(cts) + ',"ev_lo_usd":' + str.tostring(evSel, "#.##") + ',"p_lo":' + str.tostring(pSel, "#.####") + ',"n":' + str.tostring(nSel) + ',"regime":"' + regName + '","bar_time":' + str.tostring(time) + '}'
+    alert(msg, alert.freq_once_per_bar_close)
+
+// ───────────────────────────── Table
+var table tb = table.new(position.top_right, 2, 17, bgcolor=color.new(color.black, 15), border_width=1)
+f_row(int i, string k, string v, color c) =>
+    table.cell(tb, 0, i, k, text_color=color.silver, text_size=size.small, text_halign=text.align_left)
+    table.cell(tb, 1, i, v, text_color=c, text_size=size.small, text_halign=text.align_right)
+
+f_pct(float x) => na(x) ? "—" : str.tostring(x * 100, "#.0") + "%"
+f_usd(float x) => na(x) ? "—" : "$" + str.tostring(x, "#.##")
+
+if showTable and barstate.islast
+    decColor = decision == "LONG" ? color.teal : decision == "SHORT" ? color.red : color.gray
+    f_row(0,  "DECISION", decision + (cts > 0 ? " x" + str.tostring(cts) : ""), decColor)
+    f_row(1,  "Regime", regName, color.white)
+    f_row(2,  "ATR / EWMA vol", str.tostring(atrV, "#.##") + " / " + str.tostring(ewVol * 100, "#.###") + "%", color.white)
+    f_row(3,  "Vol percentile", str.tostring(volPct, "#") , color.white)
+    f_row(4,  "VR z* / drift t / ER", str.tostring(vrZ, "#.##") + " / " + str.tostring(trendT, "#.##") + " / " + str.tostring(er, "#.##"), color.white)
+    f_row(5,  "Bracket TP / SL (pts)", str.tostring(tpNow) + " / " + str.tostring(slNow), color.white)
+    f_row(6,  "Breakeven P(win)", f_pct(breakeven), color.yellow)
+    f_row(7,  "LONG  P(TP first)", f_pct(pL) + "  (lo " + f_pct(pLoL) + ")", color.white)
+    f_row(8,  "LONG  EV / EV low", f_usd(evL) + " / " + f_usd(evLoL), evLoL > 0 ? color.teal : color.gray)
+    f_row(9,  "LONG  samples", str.tostring(nL, "#") + " / " + str.tostring(minN), nL >= minN ? color.white : color.orange)
+    f_row(10, "SHORT P(TP first)", f_pct(pS) + "  (lo " + f_pct(pLoS) + ")", color.white)
+    f_row(11, "SHORT EV / EV low", f_usd(evS) + " / " + f_usd(evLoS), evLoS > 0 ? color.teal : color.gray)
+    f_row(12, "SHORT samples", str.tostring(nS, "#") + " / " + str.tostring(minN), nS >= minN ? color.white : color.orange)
+    f_row(13, "Alpha (Bonferroni K=" + str.tostring(K) + ")", str.tostring(alphaIn / K, "#.#####"), color.white)
+    f_row(14, "Kelly f* (at p low)", str.tostring(kStar, "#.###"), color.white)
+    f_row(15, "Costs fixed / contract", f_usd(fixedNow), color.white)
+    f_row(16, "Note", "research only; not proof of edge", color.gray)
