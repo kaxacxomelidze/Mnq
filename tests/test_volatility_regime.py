@@ -98,7 +98,32 @@ def test_classify_regime():
     rng = np.random.default_rng(9)
     trend = 20000 * np.exp(np.cumsum(0.002 + rng.normal(0, 0.0005, 121)))
     st = classify_regime(trend, VolBucket.NORMAL)
-    assert st.regime in (Regime.TRENDING_UP, Regime.NEUTRAL)
+    assert st.regime in (Regime.TRENDING_UP, Regime.UNKNOWN) and st.data_ok
     assert classify_regime(trend, VolBucket.EXTREME).regime is Regime.UNSTABLE
     assert classify_regime(trend, VolBucket.NORMAL, stale=True).regime is Regime.UNSTABLE
     assert classify_regime(trend[:5], VolBucket.NORMAL).regime is Regime.UNKNOWN
+
+
+def test_regime_states_and_change_point():
+    rng = np.random.default_rng(21)
+    # mean reverting: strongly negatively autocorrelated returns
+    e = rng.normal(0, 0.0005, 401)
+    mr = 20000 * np.exp(np.cumsum(np.diff(e)))
+    assert classify_regime(mr, VolBucket.NORMAL).regime is Regime.MEAN_REVERTING
+    # variance break: calm then a sudden 5x vol burst in the last 20 returns
+    r = np.concatenate([rng.normal(0, 0.0003, 200), rng.normal(0, 0.0015, 20)])
+    brk = 20000 * np.exp(np.cumsum(r))
+    st = classify_regime(brk, VolBucket.NORMAL)
+    assert st.regime is Regime.UNSTABLE and st.variance_break_p < 0.001
+    # pure noise, normal vol: no forced label
+    noise = 20000 * np.exp(np.cumsum(rng.normal(0, 0.0005, 121)))
+    assert classify_regime(noise, VolBucket.NORMAL).regime in (Regime.UNKNOWN, Regime.RANGE_BOUND)
+    assert classify_regime(noise, VolBucket.HIGH).regime in (Regime.HIGH_VOLATILITY, Regime.RANGE_BOUND)
+    assert classify_regime(noise, VolBucket.UNKNOWN).data_ok is False
+
+
+def test_variance_break_false_positive_rate():
+    from mnq.quant.regime import variance_break_pvalue
+    rng = np.random.default_rng(3)
+    hits = sum(variance_break_pvalue(rng.normal(0, 1, 120)) < 0.001 for _ in range(1000))
+    assert hits <= 5

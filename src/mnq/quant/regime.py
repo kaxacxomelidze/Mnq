@@ -13,8 +13,10 @@ from mnq.quant.volatility import VolBucket
 class Regime(str, Enum):
     TRENDING_UP = "TRENDING_UP"
     TRENDING_DOWN = "TRENDING_DOWN"
-    RANGING = "RANGING"
-    NEUTRAL = "NEUTRAL"
+    MEAN_REVERTING = "MEAN_REVERTING"
+    RANGE_BOUND = "RANGE_BOUND"
+    HIGH_VOLATILITY = "HIGH_VOLATILITY"
+    LOW_VOLATILITY = "LOW_VOLATILITY"
     UNSTABLE = "UNSTABLE"
     UNKNOWN = "UNKNOWN"
 
@@ -89,15 +91,35 @@ def vol_of_vol_z(vol_series, window: int = 20) -> float:
     return float((last - hist.mean()) / sd) if sd > 0 else 0.0
 
 
+def variance_break_pvalue(returns, recent: int = 20) -> float:
+    """Change-point check: two-sided F-test of Var(last `recent` returns) vs Var(the rest).
+
+    Small p => the variance just changed (structural break) => treat the market as UNSTABLE.
+    """
+    from scipy.stats import f as f_dist
+    r = np.asarray(returns, dtype=float)
+    if r.size < recent + 20:
+        return 1.0
+    a, b = r[-recent:], r[:-recent]
+    va, vb = a.var(ddof=1), b.var(ddof=1)
+    if va == 0 or vb == 0:
+        return 1.0
+    F = va / vb
+    p_upper = f_dist.sf(F, a.size - 1, b.size - 1)
+    return float(min(1.0, 2 * min(p_upper, 1 - p_upper)))
+
+
 @dataclass(frozen=True)
 class RegimeState:
     regime: Regime
+    data_ok: bool
     vr: float
     vr_z: float
     efficiency: float
     trend_t: float
     vol_bucket: VolBucket
     vol_of_vol_z: float
+    variance_break_p: float
     reasons: tuple[str, ...]
 
     def to_dict(self) -> dict:
@@ -114,38 +136,56 @@ class RegimeThresholds:
     range_t: float = 1.0
     range_er: float = 0.2
     vov_z: float = 3.0
+    break_p: float = 0.001
 
 
 def classify_regime(close, vol_bucket: VolBucket, vol_series=None, q: int = 5,
                     stale: bool = False, th: RegimeThresholds = RegimeThresholds()) -> RegimeState:
-    """Classify the regime from a trailing window of closes (last element = now)."""
+    """Classify the regime from a trailing window of closes (last element = now).
+
+    Order: data quality -> instability -> significant trend -> significant mean reversion ->
+    quiet range -> volatility state -> UNKNOWN (no statistically supported structure).
+    The classifier never forces a confident label: without evidence the answer is UNKNOWN.
+    """
+    nan = math.nan
     c = np.asarray(close, dtype=float)
-    reasons: list[str] = []
     if stale:
-        return RegimeState(Regime.UNSTABLE, math.nan, math.nan, math.nan, math.nan,
-                           vol_bucket, math.nan, ("data stale",))
-    if c.size < 4 * q + 1 or np.any(c <= 0) or np.any(np.isnan(c)):
-        return RegimeState(Regime.UNKNOWN, math.nan, math.nan, math.nan, math.nan,
-                           vol_bucket, math.nan, ("insufficient or invalid data",))
+        return RegimeState(Regime.UNSTABLE, False, nan, nan, nan, nan, vol_bucket, nan, nan, ("data stale",))
+    if c.size < 4 * q + 1 or np.any(c <= 0) or np.any(np.isnan(c)) or vol_bucket is VolBucket.UNKNOWN:
+        return RegimeState(Regime.UNKNOWN, False, nan, nan, nan, nan, vol_bucket, nan, nan,
+                           ("insufficient or invalid data",))
     r = np.diff(np.log(c))
     vr, vz = variance_ratio(r, q)
     er = efficiency_ratio(c)
     tt = newey_west_mean_tstat(r)
     vov = vol_of_vol_z(vol_series) if vol_series is not None else 0.0
+    bp = variance_break_pvalue(r)
 
+    reasons: list[str] = []
     if vol_bucket is VolBucket.EXTREME:
         reasons.append("volatility in EXTREME bucket")
     if abs(vov) > th.vov_z:
         reasons.append(f"vol-of-vol shock z={vov:.2f}")
+    if bp < th.break_p:
+        reasons.append(f"variance break (change point) p={bp:.1e}")
     if reasons:
         regime = Regime.UNSTABLE
     elif abs(tt) > th.trend_t and vz > th.vr_z:
         regime = Regime.TRENDING_UP if tt > 0 else Regime.TRENDING_DOWN
         reasons.append(f"drift t={tt:.2f} and VR z*={vz:.2f} significant")
-    elif vz < -th.vr_z or (abs(tt) < th.range_t and er < th.range_er):
-        regime = Regime.RANGING
-        reasons.append(f"mean reversion (VR z*={vz:.2f}) or no drift with low ER={er:.2f}")
+    elif vz < -th.vr_z:
+        regime = Regime.MEAN_REVERTING
+        reasons.append(f"negative autocorrelation: VR z*={vz:.2f}")
+    elif abs(tt) < th.range_t and er < th.range_er:
+        regime = Regime.RANGE_BOUND
+        reasons.append(f"no drift (t={tt:.2f}) and low efficiency ER={er:.2f}")
+    elif vol_bucket is VolBucket.HIGH:
+        regime = Regime.HIGH_VOLATILITY
+        reasons.append("no significant structure; volatility HIGH")
+    elif vol_bucket is VolBucket.LOW:
+        regime = Regime.LOW_VOLATILITY
+        reasons.append("no significant structure; volatility LOW")
     else:
-        regime = Regime.NEUTRAL
-        reasons.append("no statistically significant trend or mean reversion")
-    return RegimeState(regime, vr, vz, er, tt, vol_bucket, vov, tuple(reasons))
+        regime = Regime.UNKNOWN
+        reasons.append("no statistically significant structure")
+    return RegimeState(regime, True, vr, vz, er, tt, vol_bucket, vov, bp, tuple(reasons))

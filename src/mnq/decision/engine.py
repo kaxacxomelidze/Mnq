@@ -1,31 +1,36 @@
-"""Central decision engine. See docs/ARCHITECTURE.md §2, §5 and MATH_SPEC.md.
+"""Futures decision engine (MNQ). See docs/ARCHITECTURE.md §2, §5, MATH_SPEC.md, AUDIT.md.
 
 Pipeline per bar close:
-  features (ATR, EWMA vol, vol bucket, regime)
-  -> if in position: CLOSE_POSITION only on risk/session/regime grounds, else hold (NO_TRADE)
-  -> for each candidate (direction x bracket): edge-store estimate at Bonferroni alpha
-  -> keep candidates with n_eff >= min_samples and EV lower bound > 0
-  -> Kelly size at the lower bound of p -> risk manager verdict
-Every return value carries the reasons and every metric used.
+  shared FeaturePipeline (ATR, EWMA vol, vol percentile, regime)  [same code as research]
+  -> if in position: CLOSE_POSITION only on risk/session/regime grounds, else hold
+  -> data quality / UNSTABLE / event blackout -> NO_TRADE
+  -> each candidate (direction x bracket) in the current (regime, vol, session) context:
+     edge-store estimate at Bonferroni alpha
+  -> eligible only if EV state is EVIDENCED_POSITIVE (n_eff >= min, EV_lo > min edge)
+  -> fractional Kelly at the lower bound of p -> RiskManager verdict (absolute authority)
+Every return value carries the reasons, EV breakdown and provenance.
 """
 from __future__ import annotations
 
 import math
 from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import Enum
 
 import numpy as np
+import pandas as pd
 
 from mnq.config import Settings
+from mnq.events import EventCalendar
+from mnq.features import BAR_1M, FeatureParams, Features, feature_arrays, snapshot
 from mnq.instrument import MNQ, Instrument
 from mnq.quant.kelly import size_position
 from mnq.quant.probability import prob_tp_before_sl
-from mnq.quant.regime import Regime, RegimeState, classify_regime
-from mnq.quant.volatility import (VolBucket, atr, classify_vol, ewma_vol_now, log_returns,
-                                  trailing_percentile)
-from mnq.research.edge_store import EdgeStore, SetupEstimate, SetupKey
+from mnq.quant.regime import Regime
+from mnq.research.edge_store import EdgeStore, EVState, SetupEstimate, SetupKey
+from mnq.research.labeling import bracket_points
 from mnq.risk.manager import RiskManager, TradeIntent
+from mnq.session import session_bucket
 
 
 class Action(str, Enum):
@@ -37,33 +42,16 @@ class Action(str, Enum):
 
 @dataclass(frozen=True)
 class EngineParams:
-    atr_period: int = 14
-    ewma_lambda: float = 0.94
-    vol_rank_window: int = 390          # ~1 RTH session of 1-min bars
-    regime_window: int = 120
-    vr_q: int = 5
+    features: FeatureParams = FeatureParams()
     brackets: tuple[tuple[float, float], ...] = ((1.0, 1.0), (1.5, 1.0), (2.0, 1.0), (1.0, 1.5))
+    horizon: int = 30
     flatten_on_unstable: bool = True
+    condition_on_session: bool = True
+    require_event_calendar: bool = False    # True in paper/live (set by the runtime builder)
 
     @property
     def min_bars(self) -> int:
-        return max(self.vol_rank_window, self.regime_window) + self.atr_period + 2
-
-
-@dataclass(frozen=True)
-class Features:
-    ts: datetime
-    close: float
-    atr: float
-    ewma_vol: float
-    vol_percentile: float
-    vol_bucket: VolBucket
-    regime: RegimeState
-
-    def to_dict(self) -> dict:
-        return {"ts": self.ts.isoformat(), "close": self.close, "atr": self.atr,
-                "ewma_vol": self.ewma_vol, "vol_percentile": self.vol_percentile,
-                "vol_bucket": self.vol_bucket.value, "regime": self.regime.to_dict()}
+        return self.features.min_bars
 
 
 @dataclass
@@ -89,42 +77,63 @@ class Decision:
         return d
 
 
+class LookAheadError(RuntimeError):
+    pass
+
+
 @dataclass(frozen=True)
 class Bars:
-    """Trailing OHLC window; last element is the bar that just closed at `ts`."""
+    """Trailing OHLC window. `ts` is the DECISION time = close of the last bar.
+
+    Use Bars.from_frame(df) with a DataFrame indexed by bar OPEN time (UTC); it sets
+    ts = last_open + bar_length and verifies that no bar ends after ts (audit D-01).
+    """
     ts: datetime
     open: np.ndarray
     high: np.ndarray
     low: np.ndarray
     close: np.ndarray
+    last_bar_open: datetime | None = None
+    bar_length: timedelta = BAR_1M
+
+    def __post_init__(self):
+        if self.ts.tzinfo is None:
+            raise ValueError("Bars.ts must be timezone-aware")
+        if self.last_bar_open is not None and self.last_bar_open + self.bar_length > self.ts:
+            raise LookAheadError(f"bar opened {self.last_bar_open} is not complete at decision time {self.ts}")
+
+    @classmethod
+    def from_frame(cls, df: pd.DataFrame, bar_length: timedelta = BAR_1M,
+                   decision_ts: datetime | None = None) -> "Bars":
+        idx = df.index
+        if idx.tz is None:
+            raise ValueError("bar index must be timezone-aware (UTC)")
+        if not idx.is_monotonic_increasing or idx.has_duplicates:
+            raise ValueError("bar index must be strictly increasing")
+        last_open = idx[-1].to_pydatetime()
+        ts = decision_ts or (last_open + bar_length)
+        return cls(ts, df["open"].to_numpy(float), df["high"].to_numpy(float), df["low"].to_numpy(float),
+                   df["close"].to_numpy(float), last_open, bar_length)
 
 
 def compute_features(bars: Bars, p: EngineParams, stale: bool = False) -> Features | None:
     c = np.asarray(bars.close, dtype=float)
     if c.size < p.min_bars:
         return None
-    a = atr(bars.high, bars.low, c, p.atr_period)
-    r = log_returns(c)
-    ev = ewma_vol_now(r, p.ewma_lambda)
-    pct = trailing_percentile(ev, p.vol_rank_window)
-    bucket = classify_vol(pct[-1])
-    reg = classify_regime(c[-(p.regime_window + 1):], bucket, ev[-(p.regime_window):], q=p.vr_q, stale=stale)
-    return Features(bars.ts, float(c[-1]), float(a[-1]), float(ev[-1]), float(pct[-1]), bucket, reg)
+    fa = feature_arrays(bars.high, bars.low, c, p.features)
+    return snapshot(bars.ts, c, fa, c.size - 1, p.features, stale)
 
 
 class DecisionEngine:
     def __init__(self, settings: Settings, edge_store: EdgeStore, risk: RiskManager,
-                 params: EngineParams = EngineParams(), instrument: Instrument = MNQ):
+                 params: EngineParams = EngineParams(), instrument: Instrument = MNQ,
+                 events: EventCalendar | None = None):
         self.s = settings
         self.edges = edge_store
         self.risk = risk
         self.p = params
         self.inst = instrument
-
-    def _bracket_points(self, atr_value: float, tp_mult: float, sl_mult: float) -> tuple[float, float]:
-        tick = self.inst.tick_size
-        return (max(tick, self.inst.ceil_to_tick(tp_mult * atr_value)),
-                max(tick, self.inst.ceil_to_tick(sl_mult * atr_value)))
+        self.events = events
 
     def decide(self, bars: Bars, position_qty: int = 0, data_stale: bool = False) -> Decision:
         now = bars.ts
@@ -132,7 +141,9 @@ class DecisionEngine:
         feats = compute_features(bars, self.p, stale=data_stale)
         if feats is None:
             return Decision(now, Action.NO_TRADE, reasons=[f"warm-up: need {self.p.min_bars} bars"])
-        metrics: dict = {"features": feats.to_dict(), "risk": self.risk.snapshot()}
+        session = session_bucket(now) if self.p.condition_on_session else "ALL"
+        metrics: dict = {"features": feats.to_dict(), "session": session, "risk": self.risk.snapshot(),
+                         "model_version": self.edges.model_version}
 
         # ---- in position: exits are owned by the bracket; engine only forces flat
         if position_qty != 0:
@@ -144,21 +155,29 @@ class DecisionEngine:
                                 reasons=["regime UNSTABLE: " + "; ".join(feats.regime.reasons)], metrics=metrics)
             return Decision(now, Action.NO_TRADE, reasons=["holding: protective bracket active"], metrics=metrics)
 
-        if feats.regime.regime in (Regime.UNSTABLE, Regime.UNKNOWN):
+        if feats.regime.regime is Regime.UNSTABLE:
             return Decision(now, Action.NO_TRADE,
-                            reasons=[f"regime {feats.regime.regime.value}: " + "; ".join(feats.regime.reasons)],
-                            metrics=metrics)
+                            reasons=["regime UNSTABLE: " + "; ".join(feats.regime.reasons)], metrics=metrics)
+        if not feats.regime.data_ok:
+            return Decision(now, Action.NO_TRADE,
+                            reasons=["insufficient data: " + "; ".join(feats.regime.reasons)], metrics=metrics)
         if not (feats.atr > 0 and math.isfinite(feats.atr)):
             return Decision(now, Action.NO_TRADE, reasons=["invalid ATR"], metrics=metrics)
+        if self.events is not None:
+            blocked, why = self.events.check(now)
+            if blocked:
+                return Decision(now, Action.NO_TRADE, reasons=[why], metrics=metrics)
+        elif self.p.require_event_calendar:
+            return Decision(now, Action.NO_TRADE, reasons=["no economic-event calendar loaded"], metrics=metrics)
 
-        # ---- evaluate every candidate setup
+        # ---- evaluate every candidate setup in the current context
         alpha = self.edges.alpha_effective()
         cands: list[tuple[int, SetupEstimate, float, float]] = []
         for direction in (1, -1):
             for tp_m, sl_m in self.p.brackets:
-                key = SetupKey(direction, feats.regime.regime.value, feats.vol_bucket.value, tp_m, sl_m)
-                tp_pts, sl_pts = self._bracket_points(feats.atr, tp_m, sl_m)
-                cands.append((direction, self.edges.estimate(key, tp_pts, sl_pts, alpha), tp_pts, sl_pts))
+                key = SetupKey(direction, feats.regime.regime.value, feats.vol_bucket.value, session, tp_m, sl_m)
+                tp_pts, sl_pts = bracket_points(feats.atr, tp_m, sl_m, self.inst)
+                cands.append((direction, self.edges.estimate(key, tp_pts, sl_pts, alpha, feats.atr), tp_pts, sl_pts))
 
         best_by_dir = {d: max((c for c in cands if c[0] == d), key=lambda c: c[1].p_win - c[1].breakeven_p)
                        for d in (1, -1)}
@@ -168,13 +187,15 @@ class DecisionEngine:
                                           for t, s in self.p.brackets}
         metrics["candidates"] = [c[1].to_dict() for c in cands]
 
-        eligible = [c for c in cands if c[1].n_eff >= self.s.stats.min_samples and c[1].ev_lo_usd > 0]
+        eligible = [c for c in cands if c[1].ev_state == EVState.EVIDENCED]
         if not eligible:
-            n_max = max(c[1].n_eff for c in cands)
             best = max(cands, key=lambda c: c[1].ev_lo_usd)
-            reason = (f"no setup with n_eff >= {self.s.stats.min_samples} and EV lower bound > 0 "
-                      f"(max n_eff={n_max:.0f}; best EV_lo=${best[1].ev_lo_usd:.2f} for {best[1].key})")
-            return Decision(now, Action.NO_TRADE, p_long=p_long, p_short=p_short,
+            states = {s: sum(1 for c in cands if c[1].ev_state == s)
+                      for s in (EVState.NEGATIVE, EVState.UNCERTAIN, EVState.EVIDENCED)}
+            reason = (f"no setup with evidenced edge (n_eff >= {self.s.stats.min_samples} and "
+                      f"EV_lo > ${self.s.stats.min_edge_usd:.2f}); states={states}; best EV_lo="
+                      f"${best[1].ev_lo_usd:.2f} for {best[1].key} (n={best[1].n}, n_eff={best[1].n_eff:.0f})")
+            return Decision(now, Action.NO_TRADE, p_long=p_long, p_short=p_short, setup_key=best[1].key,
                             ev_usd=best[1].ev_usd, ev_lo_usd=best[1].ev_lo_usd, reasons=[reason], metrics=metrics)
 
         direction, est, tp_pts, sl_pts = max(eligible, key=lambda c: c[1].ev_lo_usd)
@@ -183,20 +204,25 @@ class DecisionEngine:
                                rc.kelly_fraction, rc.max_risk_per_trade, rc.max_contracts,
                                self.risk.remaining_daily_loss)
         metrics["sizing"] = sizing.to_dict()
-        if sizing.contracts == 0:
-            return Decision(now, Action.NO_TRADE, p_long=p_long, p_short=p_short, ev_usd=est.ev_usd,
-                            ev_lo_usd=est.ev_lo_usd, confidence=est.prob_p_above_breakeven, setup_key=est.key,
-                            reasons=[f"edge too small for 1 contract: Kelly f*={sizing.kelly_full:.4f}, "
-                                     f"limited by {sizing.limited_by}"], metrics=metrics)
-        verdict = self.risk.evaluate(TradeIntent(direction, sizing.contracts, est.net_loss_usd), now)
-        metrics["risk_verdict"] = verdict.to_dict()
+        metrics["ev_breakdown"] = est.breakdown
+        metrics["provenance"] = {k: getattr(est, k) for k in
+                                 ("model_version", "n", "n_eff", "n_eff_autocorr", "data_start", "data_end",
+                                  "p_win_ci", "ambiguous_pct", "alpha_used")}
         base = dict(p_long=p_long, p_short=p_short, ev_usd=est.ev_usd, ev_lo_usd=est.ev_lo_usd,
                     confidence=est.prob_p_above_breakeven, setup_key=est.key,
                     tp_points=tp_pts, sl_points=sl_pts, metrics=metrics)
+        if sizing.contracts == 0:
+            return Decision(now, Action.NO_TRADE, reasons=[f"edge too small for 1 contract: Kelly f*="
+                            f"{sizing.kelly_full:.4f}, limited by {sizing.limited_by}"], **base)
+        verdict = self.risk.evaluate(TradeIntent(direction, sizing.contracts, est.net_loss_usd), now)
+        metrics["risk_verdict"] = verdict.to_dict()
         if not verdict.approved:
             return Decision(now, Action.NO_TRADE, reasons=["edge found but risk veto: " + "; ".join(verdict.reasons)],
                             **base)
+        metrics["ev_breakdown"] = {**est.breakdown, "contracts": verdict.contracts,
+                                   "ev_total_usd": est.ev_usd * verdict.contracts}
         why = (f"{est.key}: p={est.p_win:.3f} (lo {est.p_win_lo:.3f}) vs breakeven {est.breakeven_p:.3f}, "
-               f"EV=${est.ev_usd:.2f} EV_lo=${est.ev_lo_usd:.2f}/contract, n={est.n}, alpha={alpha:.4f}")
+               f"EV=${est.ev_usd:.2f} EV_lo=${est.ev_lo_usd:.2f}/contract, n={est.n} n_eff={est.n_eff:.0f}, "
+               f"alpha={alpha:.5f}, ambiguous={est.ambiguous_pct:.1%}")
         return Decision(now, Action.LONG if direction == 1 else Action.SHORT, contracts=verdict.contracts,
                         reasons=[why, *verdict.reasons], **base)

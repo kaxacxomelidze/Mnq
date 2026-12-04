@@ -7,18 +7,18 @@ Then a Monte Carlo on the positive-control trade outcomes.
 Run:  python scripts/demo_controls.py
 """
 from collections import Counter
-from datetime import timezone
-
 import numpy as np
 
 from mnq.config import RiskConfig, Settings, StatsConfig
 from mnq.data.synthetic import synthetic_bars
 from mnq.decision.engine import Bars, DecisionEngine, EngineParams
+from mnq.features import FeatureParams
 from mnq.quant.monte_carlo import run_monte_carlo
 from mnq.research.build import build_edge_store
 from mnq.risk.manager import RiskManager
 
-P = EngineParams(vol_rank_window=120, regime_window=60, brackets=((1.0, 1.0), (2.0, 1.0)))
+P = EngineParams(features=FeatureParams(vol_rank_window=120, regime_window=60, ewma_warmup=150),
+                 brackets=((1.0, 1.0), (2.0, 1.0)), condition_on_session=False)
 S = Settings(risk=RiskConfig(max_daily_loss=1000, max_risk_per_trade=200, max_drawdown=3000),
              stats=StatsConfig(min_samples=100, forgetting=1.0))
 
@@ -29,9 +29,7 @@ def run(label, drift, seed):
     eng = DecisionEngine(S, store, RiskManager(S.risk), P)
     decisions = []
     for i in range(7000, len(df), 7):                          # out-of-sample bars
-        w = df.iloc[i - P.min_bars - 5:i + 1]
-        ts = w.index[-1].to_pydatetime().astimezone(timezone.utc)
-        decisions.append(eng.decide(Bars(ts, w.open.values, w.high.values, w.low.values, w.close.values)))
+        decisions.append(eng.decide(Bars.from_frame(df.iloc[i - P.min_bars - 5:i + 1])))
     print(f"\n=== {label} (drift/bar={drift}) — SYNTHETIC DATA ===")
     print("decisions:", dict(Counter(d.action.value for d in decisions)))
     for d in decisions[:: max(1, len(decisions) // 3)][:3]:

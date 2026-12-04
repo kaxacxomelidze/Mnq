@@ -127,3 +127,72 @@ def performance_report(trade_pnl: np.ndarray, daily_pnl: np.ndarray | None = Non
         sharpe=sharpe(daily_pnl) if daily_pnl is not None else None,
         sortino=sortino(daily_pnl) if daily_pnl is not None else None,
     )
+
+
+# --------------------------------------------------------------------------- dependence-robust (audit F-03)
+def autocorr(x: np.ndarray, max_lag: int) -> np.ndarray:
+    """Sample autocorrelations rho_0..rho_max_lag (rho_0 = 1)."""
+    x = np.asarray(x, dtype=float)
+    d = x - x.mean()
+    v = (d * d).sum()
+    if v == 0:
+        return np.concatenate([[1.0], np.zeros(max_lag)])
+    return np.array([1.0] + [(d[k:] * d[:-k]).sum() / v for k in range(1, max_lag + 1)])
+
+
+def integrated_autocorr_time(x: np.ndarray) -> float:
+    """Geyer initial-positive-sequence estimate of tau = 1 + 2*sum(rho_k). tau >= 1 (clipped)."""
+    x = np.asarray(x, dtype=float)
+    n = x.size
+    if n < 8:
+        return 1.0
+    rho = autocorr(x, min(n - 2, max(4, n // 3)))
+    tau, m = 1.0, 0
+    while 2 * m + 2 < rho.size:
+        gamma = rho[2 * m + 1] + rho[2 * m + 2]
+        if gamma <= 0:
+            break
+        tau += 2 * gamma
+        m += 1
+    return max(1.0, tau)
+
+
+def effective_sample_size(x: np.ndarray) -> float:
+    """n / tau. Never above n (negative autocorrelation is not credited)."""
+    x = np.asarray(x, dtype=float)
+    return float(x.size / integrated_autocorr_time(x)) if x.size else 0.0
+
+
+def hac_mean_lower_bound(x: np.ndarray, alpha: float = 0.05, lags: int | None = None) -> float:
+    """One-sided lower bound of the mean with a Newey-West (Bartlett) HAC standard error."""
+    x = np.asarray(x, dtype=float)
+    n = x.size
+    if n < 3:
+        return -math.inf
+    if lags is None:
+        lags = int(math.floor(4 * (n / 100) ** (2 / 9)))
+    d = x - x.mean()
+    s = (d * d).sum() / n
+    for l in range(1, lags + 1):
+        s += 2 * (1 - l / (lags + 1)) * (d[l:] * d[:-l]).sum() / n
+    s = max(s, (d * d).sum() / n)       # never narrower than the i.i.d. variance
+    se = math.sqrt(s / n)
+    return float(x.mean() - sps.t.ppf(1 - alpha, n - 1) * se)
+
+
+def block_bootstrap_mean_lower_bound(x: np.ndarray, alpha: float = 0.05, mean_block: float | None = None,
+                                     n_boot: int = 2000, seed: int = 0) -> float:
+    """Stationary (Politis-Romano) bootstrap lower bound of the mean; block ~ autocorrelation time."""
+    from mnq.quant.monte_carlo import _stationary_bootstrap_idx
+    x = np.asarray(x, dtype=float)
+    n = x.size
+    if n < 5:
+        return -math.inf
+    if mean_block is None:
+        mean_block = min(max(1.0, math.ceil(integrated_autocorr_time(x))), max(1.0, n / 4))
+    rng = np.random.default_rng(seed)
+    if mean_block <= 1.0:
+        idx = rng.integers(0, n, (n_boot, n))
+    else:
+        idx = _stationary_bootstrap_idx(n, n_boot, n, mean_block, rng)
+    return float(np.quantile(x[idx].mean(axis=1), alpha))

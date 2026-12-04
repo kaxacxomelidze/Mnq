@@ -60,15 +60,6 @@ def realized_vol(returns, window: int) -> np.ndarray:
     return out
 
 
-def rolling_vol(returns, window: int) -> np.ndarray:
-    """Trailing sample std of returns (per period, not annualized)."""
-    r = _arr(returns)
-    out = np.full(r.size, np.nan)
-    for i in range(window - 1, r.size):
-        out[i] = r[i - window + 1:i + 1].std(ddof=1)
-    return out
-
-
 def annualize(per_period_vol, periods_per_year: float) -> np.ndarray:
     return np.asarray(per_period_vol) * math.sqrt(periods_per_year)
 
@@ -188,17 +179,33 @@ class VolBucket(str, Enum):
     UNKNOWN = "UNKNOWN"
 
 
-def trailing_percentile(x, window: int) -> np.ndarray:
-    """Percentile rank of x[t] within x[t-window+1 .. t] (inclusive, so no look-ahead)."""
+def trailing_percentile(x, window: int, chunk: int = 20_000) -> np.ndarray:
+    """Percentile rank of x[t] within x[t-window+1 .. t] (inclusive => no look-ahead).
+
+    Strict: defined only when ALL `window` values are finite, so research and live (which
+    see different amounts of history) produce identical values (audit F-07).
+    Rank = share of the OTHER window values strictly below x[t]. Vectorized in chunks.
+    """
     a = _arr(x)
     out = np.full(a.size, np.nan)
-    for t in range(window - 1, a.size):
-        w = a[t - window + 1:t + 1]
-        w = w[~np.isnan(w)]
-        if w.size < max(10, window // 2) or np.isnan(a[t]):
-            continue
-        out[t] = (w < a[t]).sum() / (w.size - 1) if w.size > 1 else 0.5
+    if window < 2 or a.size < window:
+        return out
+    from numpy.lib.stride_tricks import sliding_window_view
+    W = sliding_window_view(a, window)              # row i covers a[i .. i+window-1]
+    for s0 in range(0, W.shape[0], chunk):
+        blk = W[s0:s0 + chunk]
+        last = blk[:, -1:]
+        valid = np.isfinite(blk).all(axis=1)
+        rank = (blk[:, :-1] < last).sum(axis=1) / (window - 1)
+        out[s0 + window - 1:s0 + window - 1 + blk.shape[0]] = np.where(valid, rank, np.nan)
     return out
+
+
+def rolling_vol(returns, window: int) -> np.ndarray:
+    """Trailing sample std of returns (per period, not annualized)."""
+    import pandas as pd
+    r = _arr(returns)
+    return pd.Series(r).rolling(window).std(ddof=1).to_numpy()
 
 
 def classify_vol(percentile: float, low: float = 0.20, high: float = 0.80,

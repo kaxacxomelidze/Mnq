@@ -28,9 +28,14 @@ class ConfigError(ValueError):
 
 @dataclass(frozen=True)
 class CostConfig:
-    commission_per_side: float = 0.62      # USD per contract per side, incl. exchange/NFA
-    entry_slippage_ticks: float = 1.0
-    stop_slippage_ticks: float = 1.0
+    """Itemized execution costs (audit F-11). Defaults keep the previous total (1 tick entry)."""
+    commission_per_side: float = 0.62      # USD per contract per side (broker commission)
+    exchange_fee_per_side: float = 0.0     # set if your commission EXCLUDES exchange/clearing/NFA fees
+    half_spread_ticks: float = 0.5         # paid when crossing the spread with a market order
+    entry_slippage_ticks: float = 0.5      # beyond the spread, market entry
+    stop_slippage_ticks: float = 1.0       # stop fills beyond the stop price (minimum)
+    stop_slippage_atr_frac: float = 0.0    # extra stop slippage = frac * ATR (calibrate from fills)
+    limit_through_ticks: float = 1.0       # a TP limit counts as filled only if traded THROUGH by this
 
 
 @dataclass(frozen=True)
@@ -80,6 +85,7 @@ class StatsConfig:
     min_samples: int = 100
     prior_strength: float = 20.0   # n0 pseudo-observations at the no-edge prior
     forgetting: float = 0.999      # Bayesian forgetting factor lambda
+    min_edge_usd: float = 1.0      # EV lower bound must exceed this (USD per contract), not just 0
 
     def validate(self) -> None:
         if not 0 < self.alpha < 0.5:
@@ -165,9 +171,17 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
 
     costs = CostConfig(
         commission_per_side=_get(env, "MNQ_COMMISSION_PER_SIDE", 0.62, float),
-        entry_slippage_ticks=_get(env, "MNQ_ENTRY_SLIPPAGE_TICKS", 1.0, float),
+        exchange_fee_per_side=_get(env, "MNQ_EXCHANGE_FEE_PER_SIDE", 0.0, float),
+        half_spread_ticks=_get(env, "MNQ_HALF_SPREAD_TICKS", 0.5, float),
+        entry_slippage_ticks=_get(env, "MNQ_ENTRY_SLIPPAGE_TICKS", 0.5, float),
         stop_slippage_ticks=_get(env, "MNQ_STOP_SLIPPAGE_TICKS", 1.0, float),
+        stop_slippage_atr_frac=_get(env, "MNQ_STOP_SLIPPAGE_ATR_FRAC", 0.0, float),
+        limit_through_ticks=_get(env, "MNQ_LIMIT_THROUGH_TICKS", 1.0, float),
     )
+    if min(costs.commission_per_side, costs.exchange_fee_per_side, costs.half_spread_ticks,
+           costs.entry_slippage_ticks, costs.stop_slippage_ticks, costs.stop_slippage_atr_frac,
+           costs.limit_through_ticks) < 0:
+        raise ConfigError("cost parameters must be >= 0")
     risk = RiskConfig(
         account_equity=_get(env, "MNQ_ACCOUNT_EQUITY", 10_000.0, float),
         max_risk_per_trade=_get(env, "MNQ_MAX_RISK_PER_TRADE", 100.0, float),
@@ -188,6 +202,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     stats = StatsConfig(
         alpha=_get(env, "MNQ_CONFIDENCE_ALPHA", 0.05, float),
         min_samples=_get(env, "MNQ_MIN_SAMPLES", 100, int),
+        min_edge_usd=_get(env, "MNQ_MIN_EDGE_USD", 1.0, float),
     )
     risk.validate()
     stats.validate()
