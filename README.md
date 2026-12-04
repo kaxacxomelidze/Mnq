@@ -10,13 +10,15 @@ statistics, fractional Kelly, Monte Carlo, strict risk management. **Default out
 - `docs/ARCHITECTURE.md` — architecture, directory layout, DB, Tradovate + TradingView design, backtest, risk spec, roadmap
 - `docs/MATH_SPEC.md` — every formula and validation rule
 - `db/schema.sql` — PostgreSQL schema
+- `docs/VERIFY_KA.md` — შემოწმების სახელმძღვანელო (ქართულად)
 
 ## Run (Python 3.11+)
 ```bash
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
-pytest -q                                  # 60 tests
+pytest -q                                  # 73 tests
 python scripts/demo_controls.py            # negative/positive control on SYNTHETIC data
+python scripts/check_condor.py --price 21000 --iv 0.24 --rv 0.17 --ivr 45 --commission 0.75 --slippage 0.25 --max-loss 100
 ```
 
 ## Database (optional in Phase 1)
