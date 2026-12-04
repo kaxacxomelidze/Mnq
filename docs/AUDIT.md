@@ -119,3 +119,11 @@ Order = risk to capital first, then validity of evidence, then infrastructure. N
 | Official MNQ option contract specs | O-05 | Fetch from CME and version it |
 | Broker API credentials (tastytrade or Tradovate) | Step 7 | Your choice pending |
 | Economic event calendar source | F-09 | Choose a source |
+
+## Implementation progress
+
+| Step | Status | Commit / notes |
+|---|---|---|
+| 1. Safety core | **Done** | a268d09 |
+| 2. Evidence validity | **Done** | 7825360 |
+| 3. Calibration & regime validation | **Done** | `quant/calibration.py` (Brier, log loss, BSS, reliability+Wilson, ECE, logistic slope, verdict); `research/walkforward.py` (rolling/anchored folds, embargo = horizon by default, labels purged at slice end, OOS-only calibration and EVIDENCED-setup P/L); `research/regime_validation.py` (forward RV by regime with bootstrap CI, trend continuation with Wilson CI, Kruskal-Wallis). F-09/F-10/F-11 landed in step 2. |
