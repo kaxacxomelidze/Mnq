@@ -143,3 +143,32 @@ Input: per-trade net PnL samples (from OOS backtest or live).
 ## 10. Performance statistics
 
 Win rate with Wilson CI. Profit factor = Σwins/|Σlosses|. Expectancy = mean net PnL. Sharpe/Sortino on **daily** PnL, annualized with √252. Sortino uses downside deviation w.r.t. 0. Max DD on the cumulative equity curve. Recovery factor = net profit / max DD.
+
+---
+
+## 11. Options engine (Sosnoff-style short premium on MNQ options)
+
+**Pricing:** Black-76 for options on futures. `d1 = (ln(F/K) + σ²T/2)/(σ√T)`, `C = e^{−rT}(F N(d1) − K N(d2))`, `P = e^{−rT}(K N(−d2) − F N(−d1))`. Greeks are analytic (verified against finite differences in tests). IV comes from Brent root-finding inside the no-arbitrage bounds.
+
+**Structure:** a short iron condor. Short strikes sit at |Δ| = 0.16 (≈ 1 sd), rounded **away** from the money to the listed grid. Long wings are `w` strikes further out.
+- Max loss (exact, known before entry): `(w − credit)·$2 + entry commissions + exit commissions/slippage`. Hard cap `max_loss_usd` (default **$100**).
+- Credit = mid − 4·slippage per leg, floored to the premium tick.
+
+**Where the edge comes from:** for any payoff, `E_real[payoff]` under a lognormal at σ_real equals its Black-76 value at σ_real. So
+`EV_expiry = credit(IV) − Value(σ_real) − costs`. That is > 0 roughly when IV > future realized vol: the **volatility risk premium**. No VRP means no edge, and the tests prove EV = 0 when IV = RV with no costs.
+
+**Conservative real-world model used for decisions:**
+- Log returns Student-t with ν = 4 (fat tails), unit variance, scaled to σ_real·1.15 (stress for forecast error).
+- Martingale-corrected so E[F_T] = F (no drift assumed).
+
+**Management (Sosnoff rules), Monte Carlo:**
+- Daily t-distributed steps. The condor is re-marked with Black-76 at the entry IVs (sticky strike).
+- Close at 50% of credit, else at 21 DTE. Every close pays commissions + slippage.
+- Outputs win rate (Wilson CI), average win/loss, EV, **EV lower bound**, and worst case.
+
+**Trade rule:** IV rank ≥ 30 AND max loss ≤ cap AND managed EV lower bound > 0 AND stressed expiry EV > 0. The wing width maximizes the managed EV lower bound subject to the cap. IV rank 30 is a tastytrade convention and must be validated in backtest; it is not assumed.
+
+**Known model limits (stated, not hidden):**
+- Sticky-strike re-marking ignores IV changes during the trade (a vol spike makes losses worse than modeled; the vol stress partly covers this).
+- No early-assignment modeling.
+- Strike grid, premium tick and fees are configurable and **must be checked against the live MNQ option chain and the broker's fee schedule**.

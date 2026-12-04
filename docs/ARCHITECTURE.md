@@ -78,6 +78,7 @@ mnq-engine/
 │   │   ├── kelly.py             # Kelly, fractional Kelly, contract sizing
 │   │   ├── monte_carlo.py       # bootstrap MC: drawdown, streaks, ruin
 │   │   └── stats.py             # Wilson CI, Sharpe/Sortino, PF, etc.
+│   ├── options/                 # Sosnoff-style engine: Black-76, iron condor, VRP EV, management MC
 │   ├── research/
 │   │   ├── labeling.py          # triple-barrier outcome labels (no look-ahead)
 │   │   └── edge_store.py        # per-setup posteriors and PnL samples
@@ -279,6 +280,7 @@ There is **no martingale**. Size never depends on recent losses, except to reduc
 |---|---|---|
 | **0** | Architecture, math spec, DB schema | ✅ this document |
 | **1** | Quant core: EV, probability, Bayes, vol, regime, Kelly, MC, stats; labeling; edge store; risk manager; decision engine | ✅ unit tests pass; engine refuses to trade a random walk |
+| **1b** | Options engine: Black-76, Greeks, IV, iron condor with hard $ max loss, VRP-based EV, managed MC, IV rank | ✅ tests pass |
 | **2** | Historical data import (CSV/Parquet + Tradovate getChart), Postgres storage, event-driven backtester, walk-forward, reports | reproducible OOS report on ≥ 2 years of 1-min MNQ/NQ |
 | **3** | Broker ABC, SimBroker, Tradovate auth/WS/REST, execution state machine, reconciliation, paper mode on Tradovate **demo** | 4 weeks of demo trading with zero unreconciled states |
 | **4** | ML layer (LogReg, RF, GBM, XGBoost) vs Beta baseline, purged CV, model registry | only deploy if OOS log-loss/Brier beat the baseline with significance |
