@@ -95,18 +95,23 @@ class OptionChain:
     rate: float = 0.0
     source: str = "unknown"
     _by_key: dict = field(default_factory=dict, init=False, repr=False)
+    _smiles: dict = field(default_factory=dict, init=False, repr=False)
+    _strikes: dict = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self):
         if self.ts.tzinfo is None:
             raise ValueError("chain ts must be timezone-aware")
         self._by_key = {(q.expiry, q.strike, q.is_call): q for q in self.quotes}
+        for q in self.quotes:
+            self._strikes.setdefault(q.expiry, set()).add(q.strike)
+        self._strikes = {e: sorted(v) for e, v in self._strikes.items()}
 
     # ---------------------------------------------------------------- structure
     def expiries(self) -> list[date]:
-        return sorted({q.expiry for q in self.quotes})
+        return sorted(self._strikes)
 
     def strikes(self, expiry: date) -> list[float]:
-        return sorted({q.strike for q in self.quotes if q.expiry == expiry})
+        return list(self._strikes.get(expiry, []))
 
     def get(self, expiry: date, strike: float, is_call: bool) -> OptionQuote | None:
         return self._by_key.get((expiry, strike, is_call))
@@ -138,16 +143,22 @@ class OptionChain:
         except ValueError:
             return None
 
-    def smile(self, expiry: date, now: datetime | None = None) -> tuple[np.ndarray, np.ndarray]:
-        """OTM implied vols from mids (puts below F, calls at/above F)."""
+    def smile(self, expiry: date, now: datetime | None = None,
+              strikes: list[float] | None = None) -> tuple[np.ndarray, np.ndarray]:
+        """OTM implied vols from mids (puts below F, calls at/above F). Cached per (expiry, now)."""
+        ck = (expiry, now, None if strikes is None else tuple(strikes))
+        if ck in self._smiles:
+            return self._smiles[ck]
         ks, vs = [], []
-        for k in self.strikes(expiry):
+        for k in (strikes if strikes is not None else self.strikes(expiry)):
             q = self.get(expiry, k, k >= self.F)
             v = self.iv(q, now) if q else None
             if v is not None and math.isfinite(v):
                 ks.append(k)
                 vs.append(v)
-        return np.asarray(ks), np.asarray(vs)
+        out = (np.asarray(ks), np.asarray(vs))
+        self._smiles[ck] = out
+        return out
 
     def iv_func(self, expiry: date, now: datetime | None = None):
         ks, vs = self.smile(expiry, now)
@@ -156,7 +167,13 @@ class OptionChain:
         return lambda k: float(np.interp(k, ks, vs))          # flat extrapolation
 
     def atm_iv(self, expiry: date, now: datetime | None = None) -> float:
-        return self.iv_func(expiry, now)(self.F)
+        """Interpolated at F from the 3 listed strikes on each side of the money only (fast)."""
+        all_k = self.strikes(expiry)
+        i = int(np.searchsorted(all_k, self.F))
+        ks, vs = self.smile(expiry, now, all_k[max(0, i - 3):i + 3])
+        if ks.size < 2:
+            raise ValueError(f"fewer than 2 usable near-the-money IVs for {expiry}")
+        return float(np.interp(self.F, ks, vs))
 
 
 def constant_maturity_atm_iv(chain: OptionChain, now: datetime, days: float = 30.0) -> float:
