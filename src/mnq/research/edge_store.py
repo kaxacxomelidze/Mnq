@@ -104,6 +104,7 @@ class EdgeStore:
         self.instrument = instrument
         self.model_version = model_version
         self._setups: dict[SetupKey, SetupStats] = {}
+        self._sample_cache: dict = {}       # (key, n, alpha) -> EVEstimate in R units (cost-free of bracket size)
 
     # ------------------------------------------------------------------ updates
     def _get(self, key: SetupKey) -> SetupStats:
@@ -192,7 +193,10 @@ class EdgeStore:
         ev = expected_value(p_mean, econ, min(p_to, 1 - p_mean), to_gross)
         ev_lo_beta = expected_value(p_lo, econ, min(p_to, 1 - p_lo), to_gross)
         if r.size >= 5:
-            est = ev_from_samples(r, alpha)
+            ck = (key, st.n, alpha)
+            est = self._sample_cache.get(ck)
+            if est is None:
+                est = self._sample_cache[ck] = ev_from_samples(r, alpha)
             ev_lo_samples = est.ev_lo * econ.net_loss
             n_eff_ac = est.n_eff
         else:

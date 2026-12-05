@@ -135,10 +135,15 @@ class DecisionEngine:
         self.inst = instrument
         self.events = events
 
-    def decide(self, bars: Bars, position_qty: int = 0, data_stale: bool = False) -> Decision:
+    def decide(self, bars: Bars, position_qty: int = 0, data_stale: bool = False,
+               features: Features | None = None) -> Decision:
+        """`features` may be supplied by a caller that computed them with the SAME shared pipeline
+        (the backtester does this for speed; parity is tested). Its ts must equal bars.ts."""
         now = bars.ts
         self.risk.set_data_stale(data_stale)
-        feats = compute_features(bars, self.p, stale=data_stale)
+        if features is not None and features.ts != now:
+            raise LookAheadError(f"features ts {features.ts} != decision ts {now}")
+        feats = features if features is not None else compute_features(bars, self.p, stale=data_stale)
         if feats is None:
             return Decision(now, Action.NO_TRADE, reasons=[f"warm-up: need {self.p.min_bars} bars"])
         session = session_bucket(now) if self.p.condition_on_session else "ALL"

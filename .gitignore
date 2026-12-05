@@ -6,3 +6,4 @@ __pycache__/
 data/*
 !data/events_template.csv
 node_modules/
+data/reports/
