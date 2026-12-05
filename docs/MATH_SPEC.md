@@ -172,3 +172,15 @@ Win rate with Wilson CI. Profit factor = Σwins/|Σlosses|. Expectancy = mean ne
 - Sticky-strike re-marking ignores IV changes during the trade (a vol spike makes losses worse than modeled; the vol stress partly covers this).
 - No early-assignment modeling.
 - Strike grid, premium tick and fees are configurable and **must be checked against the live MNQ option chain and the broker's fee schedule**.
+
+## 12. Options realism (audit step 5)
+
+- **Skewed-t (Hansen 1994)**, standardized: c = Γ((η+1)/2)/(√(π(η−2))Γ(η/2)), a = 4λc(η−2)/(η−1), b² = 1+3λ²−a²;
+  f(z) = b·c·(1 + ((bz+a)/(1∓λ))²/(η−2))^(−(η+1)/2) for z < −a/b (−) / ≥ (+). λ < 0 ⇒ heavier down tail.
+- **Stochastic IV**: x_{t+1} = (1−κ)x_t + σ_IV(ρ z_t + √(1−ρ²) ε_t) + J_t·j_IV; marks use iv(K)·e^{x_t}.
+  Price: ln step = σ_d z_t + J_t·j_r, then normalized so E[F_{t+1}|F_t] = F_t.
+- **HAR-logRV**: ln RV̄_{t+1..t+h} = β₀ + β_d ln RV_t + β_w ln RV_w + β_m ln RV_m + e; forecast var = e^{μ+s²/2};
+  upper band e^{μ+z_{1−α}s}; stress factor = σ_hi/σ. QLIKE = mean(RV/f − ln(RV/f) − 1).
+- **Constant-maturity IV**: w(T) = σ²T linear in T between bracketing expiries; σ_cm = √(w(T*)/T*).
+- **Executable credit**: natural = bid(PS)+bid(CS)−ask(PL)−ask(CL); credit = natural + m·(mid−natural), floored to tick.
+- **BAW (b = 0)**: American = European + A·(F/F*)^q with q₂ = (1+√(1+4M/K))/2, q₁ = (1−√(1+4M/K))/2, M = 2r/σ², K = 1−e^{−rT}.

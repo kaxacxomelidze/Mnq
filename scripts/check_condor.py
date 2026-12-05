@@ -74,7 +74,7 @@ def main(argv=None) -> int:
         s, m = d.stats, d.managed
         print(f"\n  POP at expiry {s['pop_expiry']:.1%} | P(max loss) {s['p_max_loss']:.1%} | "
               f"expected move ±{s['expected_move_points']:.0f} pts")
-        print(f"  managed: win {m['win_rate']:.1%} (95% CI {m['win_rate_ci'][0]:.1%}-{m['win_rate_ci'][1]:.1%}), "
+        print(f"  managed: win {m['win_rate']:.1%} (MC noise CI {m['mc_ci'][0]:.1%}-{m['mc_ci'][1]:.1%}), "
               f"avg win ${m['avg_win_usd']:.2f}, avg loss ${m['avg_loss_usd']:.2f}, worst ${m['worst_usd']:.2f}")
     print("\nNOTE: model output from the numbers you entered. Not a guarantee.\n")
     return 0

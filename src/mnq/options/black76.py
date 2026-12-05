@@ -94,3 +94,49 @@ def price_vec(F, K: float, T: float, sigma: float, is_call: bool, r: float = 0.0
     if is_call:
         return df * (F * norm.cdf(d1) - K * norm.cdf(d2))
     return df * (K * norm.cdf(-d2) - F * norm.cdf(-d1))
+
+
+# --------------------------------------------------------------------------- American (BAW)
+def american_price(F: float, K: float, T: float, sigma: float, is_call: bool, r: float = 0.0) -> float:
+    """Barone-Adesi & Whaley (1987) approximation for an AMERICAN option on a future (cost of
+    carry b = 0). With r = 0 early exercise is never optimal and this equals Black-76 (audit O-11)."""
+    euro = price(F, K, T, sigma, is_call, r)
+    if r <= 0 or T <= 0:
+        return euro
+    M = 2 * r / sigma ** 2
+    Kf = 1 - math.exp(-r * T)
+    disc = math.exp(-r * T)
+    sst = sigma * math.sqrt(T)
+
+    def d1(S):
+        return (math.log(S / K) + 0.5 * sst * sst) / sst
+
+    if is_call:
+        q2 = (1 + math.sqrt(1 + 4 * M / Kf)) / 2
+
+        def g(S):
+            return S - K - price(S, K, T, sigma, True, r) - (1 - disc * norm.cdf(d1(S))) * S / q2
+        hi = K
+        while g(hi) < 0:
+            hi *= 2
+            if hi > K * 1e6:
+                return euro
+        S_star = brentq(g, K * (1 + 1e-9), hi) if g(K * (1 + 1e-9)) < 0 else K
+        if F >= S_star:
+            return max(F - K, euro)
+        A2 = (S_star / q2) * (1 - disc * norm.cdf(d1(S_star)))
+        return euro + A2 * (F / S_star) ** q2
+    q1 = (1 - math.sqrt(1 + 4 * M / Kf)) / 2
+
+    def h(S):
+        return K - S - price(S, K, T, sigma, False, r) + (1 - disc * norm.cdf(-d1(S))) * S / q1
+    lo = K
+    while h(lo) < 0:
+        lo /= 2
+        if lo < K * 1e-6:
+            return euro
+    S_ss = brentq(h, lo, K * (1 - 1e-9)) if h(K * (1 - 1e-9)) < 0 else K
+    if F <= S_ss:
+        return max(K - F, euro)
+    A1 = -(S_ss / q1) * (1 - disc * norm.cdf(-d1(S_ss)))
+    return euro + A1 * (F / S_ss) ** q1
