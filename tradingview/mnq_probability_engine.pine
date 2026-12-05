@@ -2,14 +2,18 @@
 // MNQ Probability Engine — TradingView research indicator
 // Same mathematics as the Python engine (docs/MATH_SPEC.md), computed causally on chart history:
 //   - ATR, EWMA volatility, volatility percentile
-//   - Regime: variance ratio z (homoskedastic approx.; Python uses the robust z*),
+//   - Regime: Lo-MacKinlay variance ratio with the heteroskedasticity-ROBUST z* (same as Python),
 //     Newey-West drift t-stat, efficiency ratio
-//   - Triple-barrier outcomes (non-overlapping) per direction x regime
+//   - Triple-barrier outcomes (non-overlapping) per direction x regime. A TP limit counts only if
+//     price trades THROUGH it; a stop gapped through fills at the open; a bar that hits both is a
+//     LOSS and is counted as ambiguous (share shown in the table).
 //   - Beta posterior on P(TP before SL), prior = driftless first-passage sl/(tp+sl)
 //   - EV per contract net of costs, lower confidence bound (Bonferroni-adjusted)
 //   - Fractional Kelly contracts at the LOWER bound of p
 // Statistics at bar i only use trades that had fully completed by bar i: no look-ahead.
 // Default output is NO TRADE. A signal needs n >= min samples AND EV lower bound > 0.
+// Everything shown is a STATISTICAL ESTIMATE from chart history, not an order and not a fill.
+// The Python engine re-checks every alert with its own data, risk manager and costs (it can veto).
 // Chart history is limited by your TradingView plan; few samples => no signals (by design).
 indicator("MNQ Probability Engine", shorttitle="MNQ-PE", overlay=true, max_bars_back=1000, max_labels_count=100)
 
@@ -24,6 +28,7 @@ grpC = "Costs (per contract)"
 commSide  = input.float(0.62, "Commission per side ($)", minval=0, group=grpC)
 entrySlip = input.float(1.0, "Entry slippage (ticks)", minval=0, group=grpC)
 stopSlip  = input.float(1.0, "Stop slippage (ticks)", minval=0, group=grpC)
+limThru   = input.float(1.0, "TP limit trade-through (ticks)", minval=0, group=grpC, tooltip="A take-profit limit counts as filled only if price trades this many ticks THROUGH it (a touch is not a fill).")
 
 grpS = "Statistics"
 alphaIn      = input.float(0.05, "Alpha (one-sided)", minval=0.001, maxval=0.25, group=grpS)
@@ -44,6 +49,9 @@ maxRisk   = input.float(100, "Max risk per trade ($)", minval=1, group=grpK)
 maxCts    = input.int(5, "Max contracts", minval=1, group=grpK)
 
 showTable = input.bool(true, "Show statistics table")
+grpW = "Webhook"
+whKey = input.string("", "Webhook passphrase", group=grpW, tooltip="Must match MNQ_WEBHOOK_SECRET on the server. Anyone who can read your alerts can read it: rotate it if shared.")
+MODEL_VERSION = "pine-edge-v2"
 
 pv   = syminfo.pointvalue   // MNQ: 2.0
 tick = syminfo.mintick      // MNQ: 0.25
@@ -80,11 +88,34 @@ ewVol  = math.sqrt(ewVar)
 volPct = ta.percentrank(ewVol, volWin)
 
 // ───────────────────────────── Regime
-rq   = math.log(close / close[vrQ])
-varA = ta.variance(r, regWin)
-varQ = ta.variance(rq, regWin)
-vr   = varQ / (vrQ * varA)
-vrZ  = (vr - 1) / math.sqrt(2.0 * (2 * vrQ - 1) * (vrQ - 1) / (3.0 * vrQ * regWin))
+// Lo-MacKinlay VR(q) on the last regWin returns, robust z* (Var(VR) ~ theta/n), as in Python
+float vr  = na
+float vrZ = na
+if bar_index > regWin + vrQ + 1
+    float mu = 0.0
+    for j = 0 to regWin - 1
+        mu += r[j]
+    mu := mu / regWin
+    float ss = 0.0
+    for j = 0 to regWin - 1
+        ss += math.pow(r[j] - mu, 2)
+    if ss > 0
+        varA0 = ss / (regWin - 1)
+        float sq = 0.0
+        for j = 0 to regWin - vrQ
+            float qs = 0.0
+            for k = 0 to vrQ - 1
+                qs += r[j + k]
+            sq += math.pow(qs - vrQ * mu, 2)
+        mQ = float(vrQ) * (regWin - vrQ + 1) * (1.0 - vrQ / float(regWin))
+        vr := (sq / mQ) / varA0
+        float theta = 0.0
+        for l = 1 to vrQ - 1
+            float num = 0.0
+            for j = 0 to regWin - l - 1
+                num += math.pow(r[j] - mu, 2) * math.pow(r[j + l] - mu, 2)
+            theta += math.pow(2.0 * (vrQ - l) / vrQ, 2) * regWin * num / (ss * ss)
+        vrZ := theta > 0 ? (vr - 1) / math.sqrt(theta / regWin) : 0.0
 er   = math.abs(close - close[regWin]) / math.sum(math.abs(close - close[1]), regWin)
 
 // Newey-West t-stat of mean return (robust to autocorrelation; ~N(0,1) on a random walk)
@@ -127,6 +158,8 @@ if warm and not na(vrZ) and not na(trendT) and not na(volPct) and not na(er)
 // ───────────────────────────── Triple-barrier outcomes (completed trades only)
 // index = direction * 4 + regime ; direction 0 = long, 1 = short
 var cnt   = array.new_float(8, 0.0)
+var amb   = array.new_float(8, 0.0)
+var firstT = array.new_int(8, 0)
 var wins  = array.new_float(8, 0.0)
 var rSum  = array.new_float(8, 0.0)
 var r2Sum = array.new_float(8, 0.0)
@@ -144,12 +177,18 @@ if tIdx > 0 and not na(regT) and regT >= 0 and not na(atrT) and atrT > 0
         if tIdx >= nextAllowed                   // non-overlapping events (honest sample size)
             int outcome = 0
             int held = horizon
+            bool ambig = false
+            float slExit = na
+            thru = limThru * tick
             for k = horizon - 1 to 0
-                hitTp = d == 0 ? high[k] >= entry + tpP : low[k] <= entry - tpP
+                hitTp = d == 0 ? high[k] >= entry + tpP + thru : low[k] <= entry - tpP - thru
                 hitSl = d == 0 ? low[k] <= entry - slP : high[k] >= entry + slP
                 if hitSl                         // SL checked first: same-bar ambiguity = loss
                     outcome := -1
                     held := horizon - k
+                    ambig := hitTp
+                    gap = k < horizon - 1 and (d == 0 ? open[k] <= entry - slP : open[k] >= entry + slP)
+                    slExit := gap ? (d == 0 ? open[k] - entry : entry - open[k]) : -slP
                     break
                 if hitTp
                     outcome := 1
@@ -159,12 +198,15 @@ if tIdx > 0 and not na(regT) and regT >= 0 and not na(atrT) and atrT > 0
             if outcome == 1
                 rr := nWin / nLoss
             else if outcome == -1
-                rr := -1.0
+                rr := (slExit * pv - stopSlip * tick * pv - fixedC) / nLoss   // gap-through stops lose more
             else
                 exitPts = d == 0 ? close - entry : entry - close
                 rr := (exitPts * pv - fixedC - entrySlip * tick * pv) / nLoss
             idx = d * 4 + regT
             array.set(cnt, idx, array.get(cnt, idx) + 1)
+            array.set(amb, idx, array.get(amb, idx) + (ambig ? 1 : 0))
+            if array.get(firstT, idx) == 0
+                array.set(firstT, idx, time[horizon])
             array.set(wins, idx, array.get(wins, idx) + (outcome == 1 ? 1 : 0))
             array.set(rSum, idx, array.get(rSum, idx) + rr)
             array.set(r2Sum, idx, array.get(r2Sum, idx) + rr * rr)
@@ -197,10 +239,11 @@ f_eval(int d) =>
         vR = (array.get(r2Sum, idx) - n * mR * mR) / (n - 1)
         evLoSamp := (mR - z * math.sqrt(math.max(vR, 0.0)) / math.sqrt(n)) * nLossNow
     evLo = na(evLoSamp) ? evLoBeta : math.min(evLoBeta, evLoSamp)
-    [n, pMean, pLo, evMean, evLo]
+    ambPct = n > 0 ? array.get(amb, idx) / n : na
+    [n, pMean, pLo, evMean, evLo, ambPct, array.get(firstT, idx)]
 
-[nL, pL, pLoL, evL, evLoL] = f_eval(0)
-[nS, pS, pLoS, evS, evLoS] = f_eval(1)
+[nL, pL, pLoL, evL, evLoL, ambL, t0L] = f_eval(0)
+[nS, pS, pLoS, evS, evLoS, ambS, t0S] = f_eval(1)
 
 okL = regime >= 0 and nL >= minN and evLoL > 0
 okS = regime >= 0 and nS >= minN and evLoS > 0
@@ -228,11 +271,11 @@ plotshape(isLong and not isLong[1] and barstate.isconfirmed, "Long edge", shape.
 plotshape(isShort and not isShort[1] and barstate.isconfirmed, "Short edge", shape.triangledown, location.abovebar, color.new(color.red, 0), size=size.small)
 
 if barstate.isconfirmed and (isLong or isShort)
-    msg = '{"source":"tradingview","symbol":"' + syminfo.ticker + '","action":"' + decision + '","close":' + str.tostring(close) + ',"tp_points":' + str.tostring(tpNow) + ',"sl_points":' + str.tostring(slNow) + ',"contracts":' + str.tostring(cts) + ',"ev_lo_usd":' + str.tostring(evSel, "#.##") + ',"p_lo":' + str.tostring(pSel, "#.####") + ',"n":' + str.tostring(nSel) + ',"regime":"' + regName + '","bar_time":' + str.tostring(time) + '}'
+    msg = '{"source":"tradingview","kind":"candidate","model":"' + MODEL_VERSION + '","passphrase":"' + whKey + '","symbol":"' + syminfo.ticker + '","action":"' + decision + '","close":' + str.tostring(close) + ',"tp_points":' + str.tostring(tpNow) + ',"sl_points":' + str.tostring(slNow) + ',"contracts":' + str.tostring(cts) + ',"ev_lo_usd":' + str.tostring(evSel, "#.##") + ',"p_lo":' + str.tostring(pSel, "#.####") + ',"n":' + str.tostring(nSel) + ',"regime":"' + regName + '","bar_time":' + str.tostring(time) + '}'
     alert(msg, alert.freq_once_per_bar_close)
 
 // ───────────────────────────── Table
-var table tb = table.new(position.top_right, 2, 17, bgcolor=color.new(color.black, 15), border_width=1)
+var table tb = table.new(position.top_right, 2, 20, bgcolor=color.new(color.black, 15), border_width=1)
 f_row(int i, string k, string v, color c) =>
     table.cell(tb, 0, i, k, text_color=color.silver, text_size=size.small, text_halign=text.align_left)
     table.cell(tb, 1, i, v, text_color=c, text_size=size.small, text_halign=text.align_right)
@@ -242,7 +285,7 @@ f_usd(float x) => na(x) ? "—" : "$" + str.tostring(x, "#.##")
 
 if showTable and barstate.islast
     decColor = decision == "LONG" ? color.teal : decision == "SHORT" ? color.red : color.gray
-    f_row(0,  "DECISION", decision + (cts > 0 ? " x" + str.tostring(cts) : ""), decColor)
+    f_row(0,  "STATISTICAL ESTIMATE", decision + (cts > 0 ? " x" + str.tostring(cts) : ""), decColor)
     f_row(1,  "Regime", regName, color.white)
     f_row(2,  "ATR / EWMA vol", str.tostring(atrV, "#.##") + " / " + str.tostring(ewVol * 100, "#.###") + "%", color.white)
     f_row(3,  "Vol percentile", str.tostring(volPct, "#") , color.white)
@@ -258,4 +301,7 @@ if showTable and barstate.islast
     f_row(13, "Alpha (Bonferroni K=" + str.tostring(K) + ")", str.tostring(alphaIn / K, "#.#####"), color.white)
     f_row(14, "Kelly f* (at p low)", str.tostring(kStar, "#.###"), color.white)
     f_row(15, "Costs fixed / contract", f_usd(fixedNow), color.white)
-    f_row(16, "Note", "research only; not proof of edge", color.gray)
+    f_row(16, "Ambiguous bars L / S", f_pct(ambL) + " / " + f_pct(ambS), color.white)
+    f_row(17, "Samples since", (t0L > 0 ? str.format_time(t0L, "yyyy-MM-dd") : "—") + " / " + (t0S > 0 ? str.format_time(t0S, "yyyy-MM-dd") : "—"), color.white)
+    f_row(18, "Model", MODEL_VERSION + " (n not autocorr-adjusted)", color.gray)
+    f_row(19, "Note", "estimate, not an order or a fill", color.gray)

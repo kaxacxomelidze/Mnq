@@ -217,8 +217,14 @@ class DecisionEngine:
                     confidence=est.prob_p_above_breakeven, setup_key=est.key,
                     tp_points=tp_pts, sl_points=sl_pts, metrics=metrics)
         if sizing.contracts == 0:
-            return Decision(now, Action.NO_TRADE, reasons=[f"edge too small for 1 contract: Kelly f*="
-                            f"{sizing.kelly_full:.4f}, limited by {sizing.limited_by}"], **base)
+            if sizing.limited_by == "max_risk_per_trade":
+                why0 = (f"1 contract risks ${est.net_loss_usd:.2f} > max risk per trade ${rc.max_risk_per_trade:.2f} "
+                        f"(stop {sl_pts:g} pts at current ATR)")
+            elif sizing.limited_by == "remaining_daily_loss":
+                why0 = f"1 contract risks ${est.net_loss_usd:.2f} > remaining daily loss ${self.risk.remaining_daily_loss:.2f}"
+            else:
+                why0 = f"edge too small for 1 contract: Kelly f*={sizing.kelly_full:.4f}, limited by {sizing.limited_by}"
+            return Decision(now, Action.NO_TRADE, reasons=[why0], **base)
         verdict = self.risk.evaluate(TradeIntent(direction, sizing.contracts, est.net_loss_usd), now)
         metrics["risk_verdict"] = verdict.to_dict()
         if not verdict.approved:

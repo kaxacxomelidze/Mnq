@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MNQ Probability Engine — Operator</title>
+<style>
+  :root { --bg:#0e1116; --panel:#161b22; --line:#262c36; --fg:#d7dde5; --mut:#8b95a3;
+          --ok:#2ea67a; --warn:#d69e2e; --bad:#e5534b; --acc:#58a6ff; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { display:flex; align-items:center; gap:12px; padding:12px 20px; border-bottom:1px solid var(--line); flex-wrap:wrap; }
+  h1 { font-size:16px; margin:0 12px 0 0; font-weight:600; }
+  .badge { padding:2px 8px; border-radius:10px; font-size:12px; font-weight:600; border:1px solid var(--line); }
+  .ok { color:var(--ok); } .warn { color:var(--warn); } .bad { color:var(--bad); } .mut { color:var(--mut); }
+  .b-ok { background:rgba(46,166,122,.15); color:var(--ok); } .b-warn { background:rgba(214,158,46,.15); color:var(--warn); }
+  .b-bad { background:rgba(229,83,75,.15); color:var(--bad); }
+  main { display:grid; grid-template-columns:repeat(auto-fit, minmax(330px, 1fr)); gap:14px; padding:16px 20px; }
+  section { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px 14px; min-width:0; }
+  section h2 { font-size:12px; text-transform:uppercase; letter-spacing:.06em; color:var(--mut); margin:0 0 10px; font-weight:600; }
+  .kv { display:grid; grid-template-columns:auto 1fr; gap:4px 14px; }
+  .kv div:nth-child(odd) { color:var(--mut); }
+  .kv div:nth-child(even) { text-align:right; font-variant-numeric:tabular-nums; }
+  .bar { height:6px; background:var(--line); border-radius:3px; overflow:hidden; margin:2px 0 8px; }
+  .bar > span { display:block; height:100%; background:var(--ok); }
+  table { width:100%; border-collapse:collapse; font-size:12px; font-variant-numeric:tabular-nums; }
+  th, td { text-align:left; padding:4px 6px; border-bottom:1px solid var(--line); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:220px; }
+  th { color:var(--mut); font-weight:500; }
+  .wide { grid-column:1 / -1; }
+  .reasons li { margin:2px 0; }
+  .controls { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  button { background:#21262d; color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:6px 12px; cursor:pointer; font:inherit; }
+  button.danger { border-color:var(--bad); color:var(--bad); }
+  input { background:#0d1117; color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:6px 8px; font:inherit; }
+  .log { font:12px ui-monospace, SFMono-Regular, Menlo, monospace; max-height:220px; overflow:auto; white-space:pre-wrap; color:var(--mut); }
+  .note { font-size:12px; color:var(--mut); margin-top:8px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>MNQ Probability Engine</h1>
+  <span id="stage" class="badge">…</span>
+  <span id="broker" class="badge">…</span>
+  <span id="kill" class="badge">…</span>
+  <span id="data" class="badge">…</span>
+  <span id="ts" class="mut" style="margin-left:auto"></span>
+</header>
+<main>
+  <section>
+    <h2>Risk</h2>
+    <div class="kv" id="risk"></div>
+    <div class="note">Daily loss used</div><div class="bar"><span id="dlbar"></span></div>
+    <div class="note">Drawdown used</div><div class="bar"><span id="ddbar"></span></div>
+  </section>
+  <section>
+    <h2>Position</h2>
+    <div class="kv" id="pos"></div>
+  </section>
+  <section>
+    <h2>Latest decision (statistical estimate)</h2>
+    <div class="kv" id="dec"></div>
+    <ul class="reasons" id="decwhy"></ul>
+  </section>
+  <section>
+    <h2>Stage gates</h2>
+    <ul class="reasons" id="gates"></ul>
+    <div class="controls">
+      <input id="tok" type="password" placeholder="operator token" autocomplete="off">
+      <button id="auto-on">Auto ON</button><button id="auto-off">Auto OFF</button>
+      <button id="killbtn" class="danger">KILL SWITCH</button>
+    </div>
+    <div class="note" id="ctlmsg"></div>
+  </section>
+  <section class="wide">
+    <h2>Orders (broker-confirmed states only)</h2>
+    <table id="orders"><thead><tr><th>id</th><th>role</th><th>side</th><th>qty</th><th>type</th><th>price</th><th>state</th><th>filled</th><th>avg</th></tr></thead><tbody></tbody></table>
+  </section>
+  <section>
+    <h2>Closed trades</h2>
+    <table id="trades"><thead><tr><th>time</th><th>exit</th><th>gross</th><th>fees</th><th>net</th></tr></thead><tbody></tbody></table>
+  </section>
+  <section>
+    <h2>TradingView candidates (not orders)</h2>
+    <table id="cands"><thead><tr><th>received</th><th>symbol</th><th>action</th><th>EV lo</th><th>n</th></tr></thead><tbody></tbody></table>
+  </section>
+  <section>
+    <h2>Alerts</h2>
+    <div class="log" id="alerts"></div>
+  </section>
+  <section class="wide">
+    <h2>Execution journal</h2>
+    <div class="log" id="xlog"></div>
+  </section>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const usd = (x) => (x === null || x === undefined || Number.isNaN(x)) ? "—" : (x < 0 ? "-$" : "$") + Math.abs(x).toFixed(2);
+function kv(el, rows) {
+  el.replaceChildren();
+  for (const [k, v, cls] of rows) {
+    const a = document.createElement("div"); a.textContent = k;
+    const b = document.createElement("div"); b.textContent = v; if (cls) b.className = cls;
+    el.append(a, b);
+  }
+}
+function rows(tbody, data, cols) {
+  tbody.replaceChildren();
+  for (const r of data) {
+    const tr = document.createElement("tr");
+    for (const c of cols) { const td = document.createElement("td"); const v = c(r); td.textContent = v ?? "—"; td.title = td.textContent; tr.append(td); }
+    tbody.append(tr);
+  }
+}
+function badge(el, text, cls) { el.textContent = text; el.className = "badge " + cls; }
+function list(el, items, cls) {
+  el.replaceChildren();
+  for (const t of items) { const li = document.createElement("li"); li.textContent = t; if (cls) li.className = cls; el.append(li); }
+}
+async function refresh() {
+  let s;
+  try { s = await (await fetch("/api/state")).json(); } catch (e) { badge($("stage"), "API DOWN", "b-bad"); return; }
+  const h = await (await fetch("/health")).json();
+  $("ts").textContent = new Date(s.ts).toLocaleTimeString();
+  badge($("stage"), "STAGE " + s.stage, s.stage === "LIVE" ? "b-bad" : s.stage === "PAPER" ? "b-warn" : "b-ok");
+  badge($("broker"), h.broker ? (h.broker.simulated ? "SIMULATED BROKER" : h.broker.name) + (h.broker.connected ? "" : " (disconnected)") : "no broker",
+        h.broker && !h.broker.simulated ? "b-bad" : "b-warn");
+  const r = s.risk;
+  badge($("kill"), r.kill_switch ? "KILL SWITCH ON" : r.day_locked ? "DAY LOCKED" : "risk OK", r.kill_switch || r.day_locked ? "b-bad" : "b-ok");
+  badge($("data"), "data: " + s.data.source + (h.last_bar_age_s !== null ? ` (${Math.round(h.last_bar_age_s)}s)` : ""), h.last_bar_age_s !== null && h.last_bar_age_s < 120 ? "b-ok" : "b-warn");
+  kv($("risk"), [
+    ["Daily P/L", usd(r.daily_pnl), r.daily_pnl < 0 ? "bad" : "ok"],
+    ["Daily loss remaining", usd(r.remaining_daily_loss)],
+    ["Current drawdown", usd(r.current_drawdown)],
+    ["Max drawdown limit", usd(r.max_drawdown) + " (" + r.drawdown_mode + ")"],
+    ["Distance to DD floor", usd(r.distance_to_dd_floor)],
+    ["Consecutive losses", `${r.consecutive_losses} / ${r.max_consecutive_losses}`],
+    ["Max risk / trade", usd(r.max_risk_per_trade)],
+    ["Equity", usd(r.equity + r.unrealized)],
+    ["Account state", r.account_state_known ? "reconciled" : "UNKNOWN", r.account_state_known ? "ok" : "bad"],
+    ["Execution", r.execution_uncertain ? "UNCERTAIN" : "consistent", r.execution_uncertain ? "bad" : "ok"],
+  ]);
+  const used = Math.min(1, Math.max(0, -Math.min(0, r.daily_pnl) / r.max_daily_loss));
+  $("dlbar").style.width = (used * 100) + "%"; $("dlbar").style.background = used > .66 ? "var(--bad)" : used > .33 ? "var(--warn)" : "var(--ok)";
+  const ddu = Math.min(1, r.current_drawdown / r.max_drawdown);
+  $("ddbar").style.width = (ddu * 100) + "%"; $("ddbar").style.background = ddu > .66 ? "var(--bad)" : ddu > .33 ? "var(--warn)" : "var(--ok)";
+  const p = s.position;
+  kv($("pos"), p ? [["Quantity", String(p.qty), p.qty ? "warn" : ""], ["Avg entry", p.qty ? p.avg_entry.toFixed(2) : "—"],
+                    ["Unrealized", usd(r.unrealized)], ["Open contracts", String(r.open_contracts)]] : [["Position", "no execution attached"]]);
+  const d = s.decisions[0];
+  if (d) {
+    kv($("dec"), [["Time", d.ts], ["Action", d.action + (d.contracts ? " x" + d.contracts : "")], ["Setup", d.setup_key || "—"],
+                  ["EV / EV lo", usd(d.ev_usd) + " / " + usd(d.ev_lo_usd)], ["P(long) / P(short)", `${(d.p_long ?? NaN).toFixed?.(3) ?? "—"} / ${(d.p_short ?? NaN).toFixed?.(3) ?? "—"}`]]);
+    list($("decwhy"), d.reasons || []);
+  } else { kv($("dec"), [["Decision", "none yet"]]); list($("decwhy"), []); }
+  list($("gates"), s.stage_reasons, "mut");
+  rows($("orders").tBodies[0], s.orders.slice().reverse(), [o => o.cl_ord_id.slice(-10), o => o.role, o => o.side > 0 ? "BUY" : "SELL", o => o.qty, o => o.type, o => o.price, o => o.state, o => o.filled, o => o.avg?.toFixed(2)]);
+  rows($("trades").tBodies[0], s.closed_trades.slice().reverse(), [t => t.ts.slice(11, 19), t => t.exit_role, t => usd(t.gross_usd), t => usd(t.fees_usd), t => usd(t.net_usd)]);
+  rows($("cands").tBodies[0], s.candidates, [c => c.received.slice(11, 19), c => c.symbol, c => c.action, c => usd(c.ev_lo_usd), c => c.n]);
+  $("alerts").textContent = s.alerts.map(a => `${a.ts.slice(11, 19)} [${a.level}] ${a.msg}`).join("\n") || "—";
+  $("xlog").textContent = s.execution_log.slice().reverse().join("\n") || "—";
+}
+async function op(path) {
+  const res = await fetch(path, { method: "POST", headers: { "X-Operator-Token": $("tok").value } });
+  const j = await res.json().catch(() => ({}));
+  $("ctlmsg").textContent = res.ok ? "OK: " + JSON.stringify(j) : "Refused: " + (j.detail || res.status);
+  refresh();
+}
+$("auto-on").onclick = () => op("/api/auto-trading?enabled=true");
+$("auto-off").onclick = () => op("/api/auto-trading?enabled=false");
+$("killbtn").onclick = () => { if (confirm("Engage kill switch and flatten?")) op("/api/kill?reason=dashboard"); };
+refresh(); setInterval(refresh, 2000);
+</script>
+</body>
+</html>
